@@ -19,6 +19,10 @@ This repository is public on GitHub. The following rules are absolute and overri
 All commands run from `api/` with the venv active (or via `make` which handles this automatically):
 
 ```bash
+# First-time setup: `flake.nix` provides Python 3.11, ffmpeg, make and node
+# (`direnv allow`, or `nix develop`); Python packages live in .venv
+nix develop -c bash -c 'python -m venv .venv && .venv/bin/pip install -r requirements.txt -r requirements.ci.txt'
+
 # Start sidecar (dev, hot-reload)
 cd api && source ../.venv/bin/activate && make sidecar
 

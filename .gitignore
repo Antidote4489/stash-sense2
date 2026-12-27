@@ -10,6 +10,7 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+.direnv/
 
 # Model weights (large files, download separately)
 *.h5
