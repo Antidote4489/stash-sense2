@@ -23,7 +23,7 @@
   // change this constant to match.
   const PLUGIN_ID = 'stash-sense2';
   const PLUGIN_NAME = 'Stash Sense 2';
-  const PLUGIN_VERSION = '0.42.0';
+  const PLUGIN_VERSION = '0.43.0';
 
   // Where each half of this project actually ships from on GitHub -- NOT
   // the same repo for both, despite both living in this one monorepo's
@@ -66,7 +66,10 @@
   // Bumped to 0.51.0 for Gallery Face Recommendations: the
   // gallery_face_match job type and its two /recommendations/actions/*gallery*
   // endpoints don't exist on an older sidecar.
-  const MIN_SIDECAR_VERSION = '0.51.0';
+  //
+  // Bumped to 0.52.0 for background gallery identification: the gallery
+  // button now uses /identify/gallery/{id}/start, /status and /stop.
+  const MIN_SIDECAR_VERSION = '0.52.0';
 
   // Default settings
   const DEFAULTS = {

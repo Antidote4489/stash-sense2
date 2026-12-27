@@ -2947,7 +2947,21 @@ a.ss-upstream-endpoint-badge:hover {
 .ss-gallery-actions-bar {
   display: flex;
   justify-content: flex-end;
+  gap: 8px;
   margin-bottom: 16px;
+}
+
+.ss-gallery-scan-progress {
+  width: 100%;
+  text-align: center;
+}
+
+.ss-gallery-scan-progress .ss-progress-bar-container {
+  background: var(--bs-secondary-bg, #333);
+}
+
+.ss-error .ss-rescan-btn {
+  margin-top: 16px;
 }
 
 .ss-gallery-tag-toggle {

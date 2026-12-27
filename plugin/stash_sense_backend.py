@@ -62,9 +62,11 @@ def main():
     elif mode == "identify_image":
         image_id = args.get("image_id")
         result = identify_image(sidecar_url, image_id)
-    elif mode == "identify_gallery":
-        gallery_id = args.get("gallery_id")
-        result = identify_gallery(sidecar_url, gallery_id)
+    elif mode == "identify_gallery_status":
+        result = sidecar_get(sidecar_url, f"/identify/gallery/{args.get('gallery_id')}/status")
+    elif mode in ("identify_gallery_start", "identify_gallery_stop"):
+        action = mode.rsplit("_", 1)[1]
+        result = sidecar_post(sidecar_url, f"/identify/gallery/{args.get('gallery_id')}/{action}")
     elif mode == "identify_frame":
         result = identify_frame(
             sidecar_url, args.get("image_base64", ""),
@@ -546,7 +548,7 @@ def identify_frame(sidecar_url, image_base64, top_k=None, max_distance=None):
 
     Used by the scene page's "Identify current frame" and "Select to
     identify" options -- hits the generic /identify endpoint (no Stash
-    entity involved), unlike identify_scene/identify_image/identify_gallery.
+    entity involved), unlike identify_scene/identify_image.
     """
     if not image_base64:
         return {"error": "No image data provided"}
@@ -615,43 +617,6 @@ def identify_image(sidecar_url, image_id):
         return {"error": "Connection refused - is Stash Sense running?"}
     except requests.Timeout:
         return {"error": "Request timed out"}
-    except requests.RequestException as e:
-        return {"error": f"Request failed: {e}"}
-
-
-def identify_gallery(sidecar_url, gallery_id):
-    """Identify performers across an entire gallery."""
-    if not gallery_id:
-        return {"error": "No gallery_id provided"}
-
-    try:
-        payload = {"gallery_id": str(gallery_id)}
-        log(f"Identifying gallery {gallery_id}")
-
-        response = requests.post(
-            f"{sidecar_url}/identify/gallery",
-            json=payload,
-            # One blocking request for the whole gallery, every image scanned in
-            # sequence. Longer scans belong in the gallery_face_match queue job.
-            timeout=3600,
-        )
-
-        if response.ok:
-            result = response.json()
-            log(f"Gallery {gallery_id}: {result.get('images_processed', 0)} images, "
-                f"{len(result.get('performers', []))} performers")
-            return result
-
-        try:
-            error_detail = response.json().get("detail", response.text)
-        except Exception:
-            error_detail = response.text or f"HTTP {response.status_code}"
-        return {"error": f"Identification failed: {error_detail}"}
-
-    except requests.ConnectionError:
-        return {"error": "Connection refused - is Stash Sense running?"}
-    except requests.Timeout:
-        return {"error": "Gallery identification timed out - gallery may be too large"}
     except requests.RequestException as e:
         return {"error": f"Request failed: {e}"}
 

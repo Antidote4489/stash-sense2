@@ -1,5 +1,14 @@
 ## 2026-12-28
 
+### 0.52.0 (sidecar)
+- Feature: identifying a single gallery now runs in the background, with progress, a stop option and the
+  latest result available at any time. Scans wait their turn while another scan or GPU task is running.
+- Improvement: updated onnx to 1.22+ and numpy to 2.x, which fixes known vulnerabilities in the old onnx version.
+
+### 0.43.0 (plugin)
+- Feature: the gallery identify window shows live progress and can be closed while the scan runs. The same button
+  reopens the progress or the finished result, with "Scan again". Now requires sidecar v0.52.0+.
+
 ### 0.51.0 (sidecar)
 - Feature: new Gallery Face Recommendations task scans every gallery without performers in the background and
   saves each result for review. It resumes after a stop or restart and skips galleries already scanned.
@@ -14,6 +23,12 @@
   Galleries" action. Now requires sidecar v0.51.0+.
 - Feature: performers missing from your library can be created and added to a gallery with one button.
 - Fix: identifying a large gallery on a slow device timed out after 5 minutes. The limit is now 1 hour.
+
+## 2026-12-27
+
+### 0.50.4 (sidecar)
+- Fix: if Stash was unreachable when the sidecar started, stash-box endpoints stayed unconfigured until the next
+  restart, so adding a performer from Identify failed with "Unknown or unconfigured endpoint". It now retries.
 
 ## 2026-11-29
 

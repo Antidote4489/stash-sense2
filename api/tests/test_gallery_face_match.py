@@ -1,4 +1,5 @@
 """Gallery Face Recommendations: the background scan and acting on its results."""
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -204,3 +205,143 @@ async def test_dismissing_every_performer_dismisses_the_gallery(db, pending):
     assert [c["status"] for c in _recs(db)[0].details["candidates"]] == ["dismissed", "pending"]
     assert await dismiss(2) == "dismissed"
     assert db.is_dismissed("gallery_face_match", "gallery", "1")
+
+
+# ---- Identifying one gallery from its page: runs in the background ----
+
+
+@pytest.fixture
+def manual(db):
+    """Run manual scans against a stub. `gate` holds the scan after its first image."""
+    gate = asyncio.Event()
+    outcome = {"result": _result(1, [_performer(1)])}
+
+    async def scan_images(request, should_stop, on_image):
+        on_image(0, 4)
+        on_image(1, 4)
+        await gate.wait()
+        if should_stop():
+            return _result(1, incomplete=True)
+        if isinstance(outcome["result"], Exception):
+            raise outcome["result"]
+        return outcome["result"]
+
+    with patch.object(rr, "rec_db", db), patch.dict(ident._gallery_scans, clear=True), \
+         patch.object(ident, "require_db_available", AsyncMock()), \
+         patch.object(ident, "_SCAN_WAIT_INTERVAL", 0), \
+         patch.object(ident, "_scan_gallery_images", scan_images):
+        yield gate, outcome
+
+
+async def _finish(gate):
+    gate.set()
+    await ident._gallery_scans["1"].task
+    gate.clear()
+    return await ident.get_gallery_scan_status("1")
+
+
+async def test_manual_scan_progress_and_stored_result(db, manual):
+    gate, _ = manual
+    assert not (await ident.get_gallery_scan_status("1")).running
+    assert (await ident.start_gallery_scan("1")).running
+    await asyncio.sleep(0)
+    task = ident._gallery_scans["1"].task
+    status = await ident.start_gallery_scan("1")  # a second click joins the running scan
+    assert ident._gallery_scans["1"].task is task
+    assert (status.done, status.total, status.manual) == (1, 4, True)
+    assert status.eta_seconds is not None and status.result is None
+
+    # The overnight task must not scan the same gallery at the same time
+    with pytest.raises(HTTPException):
+        await ident.identify_gallery_images(ident.GalleryIdentifyRequest(gallery_id="1"))
+    assert (await ident.get_gallery_scan_status("1")).running
+
+    status = await _finish(gate)
+    assert not status.running and status.result.performers[0].name == "P1"
+    ident._gallery_scans.clear()  # as after a restart
+    assert (await ident.get_gallery_scan_status("1")).result.performers[0].name == "P1"
+
+
+async def test_stopped_or_failed_rescan_keeps_the_earlier_result(db, manual):
+    gate, outcome = manual
+    await ident.start_gallery_scan("1")
+    await _finish(gate)
+
+    await ident.start_gallery_scan("1")
+    await ident.stop_gallery_scan("1")
+    status = await _finish(gate)
+    assert status.error is None and status.result.performers
+
+    outcome["result"] = HTTPException(status_code=404, detail="Gallery not found")
+    await ident.start_gallery_scan("1")
+    status = await _finish(gate)
+    assert status.error == "Gallery not found" and status.result.performers
+
+
+async def test_background_task_scan_is_visible_but_not_stoppable_here(db, manual):
+    gate, _ = manual
+    task = asyncio.create_task(ident.identify_gallery_images(ident.GalleryIdentifyRequest(gallery_id="1")))
+    await asyncio.sleep(0)
+    status = await ident.get_gallery_scan_status("1")
+    assert status.running and not status.manual
+    with pytest.raises(HTTPException):
+        await ident.stop_gallery_scan("1")
+    gate.set()
+    await task
+    assert (await ident.get_gallery_scan_status("1")).result.performers
+
+
+async def _settle():
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+async def test_scans_wait_their_turn_and_manual_ones_go_first(db, manual):
+    gate, _ = manual
+
+    async def status(gid):
+        return await ident.get_gallery_scan_status(gid)
+
+    def background(gid):
+        return asyncio.create_task(ident.identify_gallery_images(ident.GalleryIdentifyRequest(gallery_id=gid)))
+
+    first = background("1")
+    await _settle()
+    await ident.start_gallery_scan("2")
+    await ident.start_gallery_scan("3")
+    await _settle()
+    assert (await status("1")).waiting_for is None
+    assert (await status("2")).waiting_for == (await status("3")).waiting_for == "another gallery scan"
+
+    # A waiting scan can be cancelled
+    await ident.stop_gallery_scan("3")
+    await _settle()
+    assert not (await status("3")).running
+
+    # The background task reaches its next gallery the moment the first one ends
+    gate.set()
+    gate.clear()  # releases only the scan already waiting at the gate
+    await first
+    second = background("4")
+    await _settle()
+    assert (await status("2")).waiting_for is None
+    assert (await status("4")).waiting_for == "another gallery scan"
+    gate.set()
+    await second
+    assert (await status("2")).result
+
+
+async def test_manual_scan_waits_for_other_gpu_tasks(db, manual):
+    import queue_router
+    gate, _ = manual
+    queue = MagicMock()
+    queue.get_status.return_value = {"running_jobs": [{"type": "fingerprint_generation"}]}
+    with patch.object(queue_router, "_queue_manager", queue):
+        await ident.start_gallery_scan("1")
+        await _settle()
+        assert (await ident.get_gallery_scan_status("1")).waiting_for == "Fingerprint Missing"
+        # The gallery task itself takes turns instead of blocking for the whole night
+        queue.get_status.return_value = {"running_jobs": [{"type": "gallery_face_match"}]}
+        await _settle()
+        assert (await ident.get_gallery_scan_status("1")).waiting_for is None
+        await _finish(gate)

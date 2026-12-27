@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Optional, Iterator, Any
 
 
-SCHEMA_VERSION = 26
+SCHEMA_VERSION = 27
 
 # The recommendation type whose target_id is a scene PAIR "<a>:<b>" (a < b) -- see the
 # "Duplicate-scene dismissals" section of RecommendationsDB.
@@ -106,6 +106,17 @@ GALLERY_SCAN_SCHEMA = """
         gallery_id TEXT PRIMARY KEY,
         image_count INTEGER NOT NULL,
         scanned_at TEXT DEFAULT (datetime('now'))
+    );
+"""
+
+
+# Latest identification result per gallery, so the gallery page's identify
+# button can show it again after the window was closed.
+GALLERY_RESULT_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS gallery_results (
+        gallery_id TEXT PRIMARY KEY,
+        result TEXT NOT NULL,
+        finished_at TEXT DEFAULT (datetime('now'))
     );
 """
 
@@ -491,6 +502,7 @@ class RecommendationsDB:
         conn.executescript(SCENE_FILE_SIGNATURE_SCHEMA)
         conn.executescript(DELTA_SCOPE_SCHEMA)
         conn.executescript(GALLERY_SCAN_SCHEMA)
+        conn.executescript(GALLERY_RESULT_SCHEMA)
 
     def _migrate_schema(self, conn: sqlite3.Connection, from_version: int):
         """Migrate schema from older version."""
@@ -992,6 +1004,10 @@ class RecommendationsDB:
         if from_version < 26:
             conn.executescript(GALLERY_SCAN_SCHEMA)
             conn.execute("UPDATE schema_version SET version = 26")
+
+        if from_version < 27:
+            conn.executescript(GALLERY_RESULT_SCHEMA)
+            conn.execute("UPDATE schema_version SET version = 27")
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -3054,6 +3070,19 @@ class RecommendationsDB:
     def clear_gallery_scans(self) -> None:
         with self._connection() as conn:
             conn.execute("DELETE FROM gallery_scans")
+
+    def save_gallery_result(self, gallery_id: str, result: dict) -> None:
+        with self._connection() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO gallery_results (gallery_id, result) VALUES (?, ?)",
+                (gallery_id, json.dumps(result)),
+            )
+
+    def get_gallery_result(self, gallery_id: str) -> tuple[Optional[dict], Optional[str]]:
+        """Latest identification result of a gallery and when it finished (UTC)."""
+        with self._connection() as conn:
+            row = conn.execute("SELECT * FROM gallery_results WHERE gallery_id = ?", (gallery_id,)).fetchone()
+            return (json.loads(row["result"]), row["finished_at"]) if row else (None, None)
 
     # ==================== Image Fingerprints ====================
 

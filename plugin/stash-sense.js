@@ -2646,26 +2646,18 @@
         document.body.appendChild(floatingBtn);
       },
 
-      // Call the gallery identification API
-      async identifyGallery(galleryId, onProgress) {
+      // Gallery scans run in the sidecar, independent of this page.
+      // action: 'status' | 'start' | 'stop'; all return the current status:
+      // {running, waiting_for, manual, done, total, eta_seconds} or {error, result, finished_at}.
+      async galleryScan(action, galleryId) {
         const settings = await SS.getSettings();
-        onProgress?.(`Connecting to ${SS.PLUGIN_NAME}...`);
-
-        const stopPolling = pollModelLoading(settings.sidecarUrl, onProgress);
-        try {
-          const result = await SS.runPluginOperation('identify_gallery', {
-            gallery_id: galleryId,
-            sidecar_url: settings.sidecarUrl,
-          });
-
-          if (result.error) {
-            throw new Error(result.error);
-          }
-
-          return result;
-        } finally {
-          stopPolling();
-        }
+        const status = await SS.runPluginOperation(`identify_gallery_${action}`, {
+          gallery_id: galleryId,
+          sidecar_url: settings.sidecarUrl,
+        });
+        // `running` is always present in a status, whose own `error` is a failed scan rather than a failed call
+        if (typeof status?.running !== 'boolean') throw new Error(status?.error || 'Unexpected response from the sidecar');
+        return status;
       },
 
       // Add performer to gallery
@@ -2739,25 +2731,106 @@
         const route = SS.getRoute();
         if (route.type !== 'gallery') return;
 
-        const galleryId = route.id;
-        const modal = this.createModal();
+        await this.showGalleryScan(this.createModal(), route.id);
+      },
+
+      // Shows whatever state the gallery is in: a running scan's progress, or
+      // the latest result. Starts a scan if there is neither, or on `rescan`.
+      async showGalleryScan(modal, galleryId, rescan = false) {
+        const loading = modal.querySelector('.ss-loading');
+        const errorDiv = modal.querySelector('.ss-error');
+        modal.querySelector('.ss-results').style.display = 'none';
+        errorDiv.style.display = 'none';
+        loading.style.display = '';
+        this.updateLoading(modal, `Connecting to ${SS.PLUGIN_NAME}...`);
 
         try {
-          this.updateLoading(modal, 'Identifying performers in gallery...', 'This may take a while for large galleries');
+          let status = await this.galleryScan(rescan ? 'start' : 'status', galleryId);
+          if (!status.running && !status.result && !status.error) {
+            status = await this.galleryScan('start', galleryId);
+          }
 
-          const results = await this.identifyGallery(galleryId, (stage) => {
-            this.updateLoading(modal, stage);
-          });
+          let failedPolls = 0;
+          while (status.running) {
+            if (!modal.isConnected) return; // closed; the scan goes on
+            this.renderGalleryProgress(modal, status, galleryId);
+            await new Promise(r => setTimeout(r, 2000));
+            if (!modal.isConnected) return;
+            try {
+              status = await this.galleryScan('status', galleryId);
+              failedPolls = 0;
+            } catch (e) {
+              // One missed poll says nothing about the scan itself
+              if (++failedPolls >= 5) throw e;
+            }
+          }
+          if (!modal.isConnected) return;
+          loading.querySelector('.ss-gallery-scan-progress')?.remove();
 
-          this.updateLoading(modal, 'Processing results...');
-          await this.renderGalleryResults(modal, results, galleryId);
+          if (status.result) {
+            await this.renderGalleryResults(modal, status.result, galleryId, status);
+          } else if (status.error) {
+            this.showError(modal, status.error);
+          } else {
+            loading.style.display = 'none';
+            errorDiv.innerHTML = '<p class="ss-error-title">Scan stopped</p>';
+            errorDiv.style.display = 'block';
+          }
         } catch (error) {
           console.error(`[${SS.PLUGIN_NAME}] Gallery analysis failed:`, error);
+          loading.querySelector('.ss-gallery-scan-progress')?.remove();
           this.showError(modal, error.message);
+        }
+
+        // Every outcome without a results list still offers another run
+        if (errorDiv.style.display !== 'none') {
+          const btn = SS.createElement('button', {
+            className: 'ss-btn ss-btn-secondary ss-rescan-btn', textContent: 'Scan again',
+          });
+          btn.addEventListener('click', () => this.showGalleryScan(modal, galleryId, true));
+          errorDiv.appendChild(btn);
         }
       },
 
-      async renderGalleryResults(modal, results, galleryId) {
+      renderGalleryProgress(modal, status, galleryId) {
+        const { done, total, waiting_for: waitingFor } = status;
+        const pct = total ? Math.floor((done / total) * 100) : 0;
+        const minutes = Math.ceil((status.eta_seconds || 0) / 60);
+        const eta = !status.eta_seconds ? ''
+          : `, about ${minutes >= 60 ? `${Math.floor(minutes / 60)} h ${minutes % 60} min` : `${minutes} min`} left`;
+        this.updateLoading(
+          modal,
+          waitingFor ? `Waiting for ${waitingFor} to finish...`
+            : total ? `Scanning image ${done + 1} of ${total} (${pct}%)${eta}` : 'Preparing the scan...',
+          'You can close this window or leave the page. The scan keeps running; open it again with the same button.',
+        );
+
+        let box = modal.querySelector('.ss-gallery-scan-progress');
+        if (!box) {
+          box = SS.createElement('div', { className: 'ss-gallery-scan-progress' });
+          box.innerHTML = `
+            <div class="ss-progress-bar-container"><div class="ss-progress-bar"></div></div>
+            ${status.manual ? '<button class="ss-btn ss-btn-secondary ss-stop-scan-btn">Stop scan</button>' : '<p class="ss-loading-detail">Running as part of the Gallery Face Recommendations task.</p>'}
+          `;
+          box.querySelector('.ss-stop-scan-btn')?.addEventListener('click', async (e) => {
+            const btn = e.currentTarget;
+            btn.disabled = true;
+            btn.textContent = 'Stopping...';
+            try {
+              await this.galleryScan('stop', galleryId);
+            } catch (err) {
+              btn.disabled = false;
+              btn.textContent = 'Stop scan';
+              this._showButtonError(btn, err);
+            }
+          });
+          modal.querySelector('.ss-loading').appendChild(box);
+        }
+        box.querySelector('.ss-progress-bar-container').style.display = waitingFor ? 'none' : '';
+        box.querySelector('.ss-progress-bar').style.width = `${pct}%`;
+      },
+
+      async renderGalleryResults(modal, results, galleryId, { finished_at: finishedAt, error } = {}) {
         const loading = modal.querySelector('.ss-loading');
         const resultsDiv = modal.querySelector('.ss-results');
         const errorDiv = modal.querySelector('.ss-error');
@@ -2786,12 +2859,23 @@
             Processed <strong>${results.images_processed}</strong>/${results.total_images} images,
             detected <strong>${results.faces_detected}</strong> faces,
             identified <strong>${results.performers.length}</strong> performer(s).
+            ${finishedAt ? `<br>Scanned ${new Date(`${finishedAt.replace(' ', 'T')}Z`).toLocaleString()}` : ''}
+            ${error ? `<br>The latest scan failed: ${SS.escapeHtml(error)}. Showing the one before.` : ''}
+            ${results.incomplete ? '<br>Some images could not be scanned.' : ''}
           </p>
           <div class="ss-gallery-actions-bar">
             <button class="ss-btn ss-btn-primary ss-accept-all-btn">Accept All</button>
+            <button class="ss-btn ss-btn-secondary ss-rescan-btn">Scan again</button>
           </div>
           <div class="ss-persons"></div>
         `;
+
+        resultsDiv.querySelector('.ss-rescan-btn')
+          .addEventListener('click', () => this.showGalleryScan(modal, galleryId, true));
+
+        // A stored result can be older than what has been added since
+        const gallery = await SS.getGallery(galleryId).catch(() => null);
+        const taggedIds = new Set((gallery?.performers || []).map(p => String(p.id)));
 
         const personsDiv = resultsDiv.querySelector('.ss-persons');
 
@@ -2807,6 +2891,7 @@
           const galGraphqlUrl = this._stashboxGraphqlUrl(galEndpoint);
           const match = { ...performer, stashdb_id: performer.performer_id };
           const localPerformer = await this._resolveLibraryPerformer(match, galGraphqlUrl);
+          const alreadyTagged = localPerformer && taggedIds.has(String(localPerformer.id));
           const esc = (s) => SS.escapeHtml(String(s ?? ''));
           const galleryAttrs = `data-stashdb-id="${esc(performer.performer_id)}"
                               data-gallery-id="${galleryId}"
@@ -2814,20 +2899,22 @@
 
           personDiv.innerHTML = `
             <div class="ss-person-header">
-              <span class="ss-person-label">${performer.name}${SS.disambHtml(performer.disambiguation || localPerformer?.disambiguation)}</span>
+              <span class="ss-person-label">${esc(performer.name)}${SS.disambHtml(performer.disambiguation || localPerformer?.disambiguation)}</span>
               <span class="ss-person-frames">Found in ${performer.image_count}/${results.total_images} images</span>
             </div>
             <div class="ss-match">
               <div class="ss-match-image">
-                ${performer.image_url ? `<img src="${SS.thumbnailUrl(performer.image_url)}" alt="${performer.name}" loading="lazy" onload="if(this.naturalWidth>this.naturalHeight)this.parentElement.classList.add('ss-thumb-landscape')" onerror="window.StashSense.imgFallback(this,'performer')" />` : `<img src="${SS.fallbackIconUri('performer')}" alt="" />`}
+                ${performer.image_url ? `<img src="${SS.thumbnailUrl(performer.image_url)}" alt="${esc(performer.name)}" loading="lazy" onload="if(this.naturalWidth>this.naturalHeight)this.parentElement.classList.add('ss-thumb-landscape')" onerror="window.StashSense.imgFallback(this,'performer')" />` : `<img src="${SS.fallbackIconUri('performer')}" alt="" />`}
               </div>
               <div class="ss-match-info">
                 <div class="ss-confidence ${confidenceClass}">${confidence}% match</div>
-                ${performer.country ? `<div class="ss-country">${performer.country}</div>` : ''}
+                ${performer.country ? `<div class="ss-country">${esc(performer.country)}</div>` : ''}
                 <div class="ss-links">
                   ${this._matchLinksHtml(match, galStashboxUrl, galEndpoint, localPerformer)}
                 </div>
-                <div class="ss-gallery-performer-actions">
+                ${alreadyTagged ? `
+                <div class="ss-actions"><span class="ss-local-status ss-already-tagged">Already tagged on gallery</span></div>
+                ` : `<div class="ss-gallery-performer-actions">
                   <div class="ss-gallery-tag-toggle">
                     <label class="ss-toggle-label">
                       <input type="checkbox" class="ss-tag-images-toggle" />
@@ -2857,12 +2944,16 @@
                       <span class="ss-local-status ss-not-in-library">Not in library</span>
                     `}
                   </div>
-                </div>
+                </div>`}
               </div>
             </div>
           `;
 
           personsDiv.appendChild(personDiv);
+        }
+
+        if (!resultsDiv.querySelector('.ss-gallery-accept-btn')) {
+          resultsDiv.querySelector('.ss-accept-all-btn').style.display = 'none';
         }
 
         let bulkAcceptInProgress = false;

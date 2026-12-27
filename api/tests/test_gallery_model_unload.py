@@ -50,6 +50,7 @@ def test_gallery_reloads_models_unloaded_mid_scan():
          patch.object(router.httpx, "AsyncClient", fake_http), \
          patch.object(router, "load_image", return_value=np.zeros((8, 8, 3), np.uint8)), \
          patch.object(router, "save_image_fingerprint"), \
+         patch.object(router, "get_rec_db"), \
          patch.object(router, "_recognizer", None), \
          patch.object(router, "_db_updater", None), \
          patch.object(router, "_db_manifest", {}), \

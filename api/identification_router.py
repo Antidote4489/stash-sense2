@@ -43,6 +43,7 @@ from stashbox_utils import _get_stashbox_client, _extract_endpoint
 from performer_disambiguation import get_disambiguation
 from sprite_parser import fetch_sprite_from_stash
 from recommendations_router import (
+    get_rec_db,
     save_scene_fingerprint,
     save_image_fingerprint,
     get_scene_signal_cache,
@@ -615,14 +616,169 @@ async def identify_gallery(request: GalleryIdentifyRequest, _=Depends(require_db
     return await identify_gallery_images(request)
 
 
+@dataclass
+class _GalleryScan:
+    """A running (or the last) scan of one gallery, for the status endpoint."""
+    manual: bool = False  # started from the gallery page, so it can be stopped there
+    running: bool = True
+    waiting_for: Optional[str] = "its turn"  # None once it is actually scanning
+    stop: bool = False
+    done: int = 0
+    total: int = 0
+    started: Optional[float] = None  # when the first image was reached
+    error: Optional[str] = None
+    task: Optional[asyncio.Task] = None  # keeps the task referenced while it runs
+
+
+# In memory only: a restart ends every scan, finished results are in the database.
+_gallery_scans: dict[str, _GalleryScan] = {}
+
+
+_SCAN_WAIT_INTERVAL = 1.0
+
+
+def _gallery_scan_blocker(scan: _GalleryScan) -> Optional[str]:
+    """What has to finish before this scan may begin, or None. One gallery is
+    scanned at a time: manual scans in the order they were started, and ahead
+    of the background task's next gallery."""
+    is_ahead = True  # of `scan` in starting order
+    for other in _gallery_scans.values():
+        if other is scan:
+            is_ahead = False
+        elif other.running and (
+            other.waiting_for is None or (other.manual and (is_ahead or not scan.manual))
+        ):
+            return "another gallery scan"
+    if scan.manual:
+        import queue_router
+        from job_models import JOB_REGISTRY, ResourceType
+        jobs = queue_router._queue_manager.get_status()["running_jobs"] if queue_router._queue_manager else []
+        for job in jobs:
+            defn = JOB_REGISTRY.get(job["type"])
+            # The gallery task takes turns with manual scans, see above
+            if defn and defn.resource == ResourceType.GPU and defn.type_id != "gallery_face_match":
+                return defn.display_name
+    return None
+
+
+class GalleryScanStatus(BaseModel):
+    running: bool = Field(description="Scanning, or waiting to")
+    waiting_for: Optional[str] = Field(None, description="What must finish before this scan begins")
+    manual: bool = False
+    done: int = 0
+    total: int = 0
+    eta_seconds: Optional[float] = None
+    error: Optional[str] = Field(None, description="Why the last scan failed")
+    result: Optional[GalleryIdentifyResponse] = Field(None, description="Latest finished result; omitted while running")
+    finished_at: Optional[str] = Field(None, description="When that result finished (UTC)")
+
+
+@router.get("/identify/gallery/{gallery_id}/status", response_model=GalleryScanStatus)
+async def get_gallery_scan_status(gallery_id: str):
+    """Progress of a gallery's running scan (from its page or the background job), or its latest result."""
+    scan = _gallery_scans.get(gallery_id)
+    if scan and scan.running:
+        eta = None
+        if scan.done and scan.started:
+            eta = (time.time() - scan.started) / scan.done * (scan.total - scan.done)
+        return GalleryScanStatus(
+            running=True, waiting_for=scan.waiting_for, manual=scan.manual, done=scan.done, total=scan.total, eta_seconds=eta,
+        )
+    result, finished_at = get_rec_db().get_gallery_result(gallery_id)
+    return GalleryScanStatus(
+        running=False, error=scan.error if scan else None, result=result, finished_at=finished_at,
+    )
+
+
+@router.post("/identify/gallery/{gallery_id}/start", response_model=GalleryScanStatus)
+async def start_gallery_scan(gallery_id: str):
+    """Scan a gallery in the background. Does nothing if it is already being scanned."""
+    current = _gallery_scans.get(gallery_id)
+    if not (current and current.running):
+        scan = _GalleryScan(manual=True)
+        _register_gallery_scan(gallery_id, scan)
+        scan.task = asyncio.create_task(_run_manual_gallery_scan(gallery_id, scan))
+    return await get_gallery_scan_status(gallery_id)
+
+
+@router.post("/identify/gallery/{gallery_id}/stop", response_model=GalleryScanStatus)
+async def stop_gallery_scan(gallery_id: str):
+    """Stop a scan started from the gallery page, after its current image."""
+    scan = _gallery_scans.get(gallery_id)
+    if scan and scan.running:
+        if not scan.manual:
+            raise HTTPException(status_code=409, detail="This scan belongs to the background task; stop it in Operations")
+        scan.stop = True
+    return await get_gallery_scan_status(gallery_id)
+
+
+def _register_gallery_scan(gallery_id: str, scan: _GalleryScan) -> None:
+    _gallery_scans.pop(gallery_id, None)  # re-insert at the end, the order is the queue
+    _gallery_scans[gallery_id] = scan
+
+
+async def _run_manual_gallery_scan(gallery_id: str, scan: _GalleryScan) -> None:
+    try:
+        await require_db_available()
+        result = await identify_gallery_images(GalleryIdentifyRequest(gallery_id=gallery_id), scan=scan)
+        if result.total_images and not result.images_processed and not scan.stop:
+            scan.error = result.errors[0] if result.errors else "No image could be read"
+    except Exception as e:
+        scan.error = str(getattr(e, "detail", None) or e) or type(e).__name__
+        logger.warning("Scan of gallery %s failed: %s", gallery_id, scan.error)
+    finally:
+        scan.running = False
+
+
 async def identify_gallery_images(
     request: GalleryIdentifyRequest,
     should_stop: Callable[[], bool] = lambda: False,
     on_image: Callable[[int, int], None] = lambda done, total: None,
+    scan: Optional[_GalleryScan] = None,
 ) -> GalleryIdentifyResponse:
-    """The gallery scan itself, shared by the endpoint above and the
-    background job (analyzers/gallery_face_match.py). should_stop is checked
-    between images; on_image(done, total) reports progress."""
+    """Scan a gallery, tracking progress and storing the result for the status
+    endpoint. Shared by the endpoints above and the background job
+    (analyzers/gallery_face_match.py). should_stop is checked between images;
+    on_image(done, total) reports progress."""
+    gallery_id = request.gallery_id
+    scan = scan or _GalleryScan()
+    current = _gallery_scans.get(gallery_id)
+    if current and current is not scan and current.running:
+        raise HTTPException(status_code=409, detail="This gallery is already being scanned")
+    if current is not scan:
+        _register_gallery_scan(gallery_id, scan)
+
+    def stopping() -> bool:
+        return scan.stop or should_stop()
+
+    def progress(done: int, total: int) -> None:
+        scan.started = scan.started or time.time()
+        scan.done, scan.total = done, total
+        on_image(done, total)
+
+    try:
+        # No await between the last check and clearing waiting_for, so two scans can't both begin
+        while blocker := _gallery_scan_blocker(scan):
+            scan.waiting_for = blocker
+            if stopping():
+                return GalleryIdentifyResponse(
+                    gallery_id=gallery_id, total_images=0, images_processed=0, faces_detected=0,
+                    performers=[], incomplete=True,
+                )
+            await asyncio.sleep(_SCAN_WAIT_INTERVAL)
+        scan.waiting_for = None
+        result = await _scan_gallery_images(request, stopping, progress)
+        # A stopped or completely failed scan must not replace an earlier good result
+        if not (result.incomplete and stopping()) and (result.images_processed or not result.total_images):
+            get_rec_db().save_gallery_result(gallery_id, result.model_dump())
+        return result
+    finally:
+        scan.running = False
+
+
+async def _scan_gallery_images(
+    request: GalleryIdentifyRequest, should_stop: Callable[[], bool], on_image: Callable[[int, int], None],
+) -> GalleryIdentifyResponse:
     t_start = time.time()
 
     base_url = _stash_url.rstrip("/")
