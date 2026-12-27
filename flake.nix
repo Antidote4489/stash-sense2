@@ -11,7 +11,7 @@
         let pkgs = nixpkgs.legacyPackages.${system};
         in {
           # Python packages come from requirements*.txt via .venv, which pins
-          # versions nixpkgs doesn't carry (numpy<2, onnx<1.18, usearch<2.25)
+          # versions nixpkgs doesn't carry (e.g. usearch<2.25)
           default = pkgs.mkShell {
             packages = with pkgs; [
               python311 # same version as the Docker images and CI

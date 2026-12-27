@@ -3,6 +3,7 @@ name: Build and Push Docker Images
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch: # builds every image without publishing anything
 
 env:
   REGISTRY: ghcr.io
@@ -58,7 +59,8 @@ jobs:
 
       - name: Validate version files match tag
         run: |
-          TAG_VERSION="${GITHUB_REF#refs/tags/v}"
+          TAG_VERSION=""
+          if [ "$GITHUB_EVENT_NAME" = push ]; then TAG_VERSION="${GITHUB_REF#refs/tags/v}"; fi
           ./scripts/check-version.sh "$TAG_VERSION"
 
       - name: Log in to GitHub Container Registry
@@ -100,7 +102,7 @@ jobs:
           context: .
           file: ./${{ matrix.dockerfile }}
           platforms: ${{ matrix.platforms }}
-          push: true
+          push: ${{ github.event_name == 'push' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           # Registry cache, not GHA cache: the Actions cache API caps out
@@ -118,10 +120,11 @@ jobs:
           # to `COPY api/ ./` whenever Dockerfile.rocm/requirements.docker.txt
           # haven't changed, which is most releases.
           cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ steps.owner.outputs.lower }}/${{ matrix.image }}:buildcache
-          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ steps.owner.outputs.lower }}/${{ matrix.image }}:buildcache,mode=max
+          cache-to: ${{ github.event_name == 'push' && format('type=registry,ref={0}/{1}/{2}:buildcache,mode=max', env.REGISTRY, steps.owner.outputs.lower, matrix.image) || '' }}
 
   release:
     needs: build
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -139,6 +142,7 @@ jobs:
   # Once the new release's images exist, drop the oldest beyond the newest 5 (per image).
   prune:
     needs: [build, release]
+    if: github.event_name == 'push'
     permissions:
       contents: read
       packages: write
