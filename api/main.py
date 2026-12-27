@@ -34,6 +34,7 @@ from identification_router import router as identification_router, init_identifi
 from stashbox_router import router as stashbox_router, init_stashbox_router
 from database_health_router import router as database_health_router, init_database_health_router, update_database_health_globals
 from funscript_router import router as funscript_router, init_funscript
+import memory_guard
 import release_info
 from database_updater import DatabaseUpdater
 from hardware import init_hardware
@@ -170,8 +171,10 @@ def reload_database(data_dir: Path) -> bool:
         mgr = get_resource_manager()
         # Unload current resources (clears router globals)
         mgr.unload(FACE_RECOGNITION_RESOURCE)
-        # Immediately reload so the hot-swap takes effect
-        mgr.require(FACE_RECOGNITION_RESOURCE)
+        # Immediately reload so the hot-swap takes effect (when low on
+        # memory, the next use loads it instead)
+        if not memory_guard.is_paused():
+            mgr.require(FACE_RECOGNITION_RESOURCE)
         return True
     except RuntimeError:
         # ResourceManager not initialized yet (shouldn't happen during
@@ -368,14 +371,19 @@ async def lifespan(app: FastAPI):
     # already covers the loading-in-progress UX, and require()'s own
     # per-group lock means a request arriving mid-load just waits on this
     # same in-flight load rather than double-loading.
-    asyncio.create_task(asyncio.to_thread(resource_mgr.require, FACE_RECOGNITION_RESOURCE))
+    async def _load_when_memory_allows() -> None:
+        await memory_guard.wait()
+        await asyncio.to_thread(resource_mgr.require, FACE_RECOGNITION_RESOURCE)
+
+    memory_task = asyncio.create_task(memory_guard.monitor())  # its first check runs before the load below
+    asyncio.create_task(_load_when_memory_allows())
 
     # Repair performer_links.json / aliases.json if they do not match the release this database is at (updates used
     # to leave them behind -- see links_sync.py). After the load above finishes, so a changed file is never swapped
     # under a load in progress; reloads only if something changed. Never blocks or breaks startup.
     async def _links_repair_after_load() -> None:
         try:
-            await asyncio.to_thread(resource_mgr.require, FACE_RECOGNITION_RESOURCE)
+            await _load_when_memory_allows()
             await db_updater.sync_links_if_stale()
         except Exception as exc:  # noqa: BLE001
             logger.warning("Link/alias repair at startup skipped: %s", exc)
@@ -447,6 +455,7 @@ async def lifespan(app: FastAPI):
     yield
 
     # Graceful shutdown — cancel idle checker
+    memory_task.cancel()
     idle_task.cancel()
     try:
         await idle_task
@@ -471,7 +480,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Stash Sense API",
     description="Face recognition and recommendations engine for Stash",
-    version="0.52.0",
+    version="0.53.0",
     lifespan=lifespan,
 )
 

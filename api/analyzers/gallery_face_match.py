@@ -13,6 +13,7 @@ import os
 
 from fastapi import HTTPException
 
+import memory_guard
 from .base import BaseAnalyzer, AnalysisResult
 
 logger = logging.getLogger(__name__)
@@ -49,6 +50,8 @@ class GalleryFaceMatchAnalyzer(BaseAnalyzer):
         # Lazy import: circular, see scene_face_match.py
         from identification_router import GalleryIdentifyRequest, identify_gallery_images, require_db_available
 
+        if not await memory_guard.wait(self.is_stop_requested):
+            return AnalysisResult(0, 0, interrupted=True)
         try:
             await require_db_available()
         except HTTPException as e:

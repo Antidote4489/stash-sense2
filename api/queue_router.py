@@ -4,8 +4,9 @@ from __future__ import annotations
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+import memory_guard
 from job_models import JOB_REGISTRY, JobPriority, ResourceType
 
 router = APIRouter(prefix="/queue", tags=["queue"])
@@ -56,6 +57,10 @@ class QueueStatusResponse(BaseModel):
     queued: int
     running: int
     running_jobs: list[dict]
+    waiting_for_memory: bool = Field(
+        False,
+        description="A running face recognition job is paused until more system memory is free",
+    )
 
 class UpdateScheduleRequest(BaseModel):
     enabled: bool
@@ -78,7 +83,13 @@ class MessageResponse(BaseModel):
 
 @router.get("/status", response_model=QueueStatusResponse)
 async def get_queue_status():
-    return _mgr().get_status()
+    status = _mgr().get_status()
+    # GPU is the resource of exactly the jobs that use face recognition, whichever device they run on
+    status["waiting_for_memory"] = memory_guard.is_paused() and any(
+        JOB_REGISTRY[job["type"]].resource == ResourceType.GPU
+        for job in status["running_jobs"] if job["type"] in JOB_REGISTRY
+    )
+    return status
 
 @router.get("/types", response_model=JobTypesResponse)
 async def get_job_types():

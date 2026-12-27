@@ -1,0 +1,158 @@
+"""Face recognition pauses and unloads its models when RAM runs out, then resumes."""
+import asyncio
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+import memory_guard as guard
+import resource_manager
+
+GB = 1024 ** 3
+
+
+@pytest.fixture
+def system(monkeypatch):
+    """A 100GB system whose loaded models use 3GB of this process's memory."""
+    class System:
+        free = 50.0
+        loaded = True
+
+        def is_loaded(self, name):
+            return self.loaded
+
+        def unload(self, name):
+            self.loaded = False
+            self.free += 3
+
+    system = System()
+    monkeypatch.setattr(guard, "_paused", False)
+    monkeypatch.setattr(guard, "_in_use", 0)
+    monkeypatch.setattr(guard, "MIN_FREE_PERCENT", 5.0)
+    monkeypatch.setattr(guard, "_available", lambda: (int(system.free * GB), 100 * GB))
+    monkeypatch.setattr(guard, "_own_bytes", lambda: (4 if system.loaded else 1) * GB)
+    monkeypatch.setattr(resource_manager, "get_resource_manager", lambda: system)
+    return system
+
+
+def test_pauses_and_unloads_below_the_limit_only(system):
+    system.free = 5.0
+    guard.check()
+    assert system.loaded and not guard.is_paused()
+    system.free = 4.9
+    guard.check()
+    assert not system.loaded and guard.is_paused()
+
+
+def test_resumes_only_with_room_to_load_the_models_again(system):
+    system.free = 4.5
+    guard.check()
+    guard.check()  # 7.5% free, but only because the models are gone
+    assert guard.is_paused()
+    system.free = 9.9
+    guard.check()
+    assert guard.is_paused()
+    system.free = 10.0
+    guard.check()
+    assert not guard.is_paused()
+
+
+def test_models_stay_until_the_current_unit_is_done(system):
+    system.free = 1.0
+    with guard.in_use():
+        guard.check()
+        assert guard.is_paused() and system.loaded
+    guard.check()
+    assert not system.loaded
+
+
+def test_zero_turns_it_off(system, monkeypatch):
+    monkeypatch.setattr(guard, "MIN_FREE_PERCENT", 0)
+    system.free = 0.1
+    guard.check()
+    assert not guard.is_paused() and system.loaded
+
+
+def test_container_limit_counts_file_cache_as_free(tmp_path, monkeypatch):
+    monkeypatch.setattr(guard, "_CGROUP", tmp_path)
+    monkeypatch.setattr(guard, "_read_kb", lambda path, key: {"MemTotal": 100 * GB, "MemAvailable": 50 * GB}[key])
+    assert guard._available() == (50 * GB, 100 * GB)  # not in a container
+    (tmp_path / "memory.max").write_text("max\n")
+    assert guard._available() == (50 * GB, 100 * GB)
+    (tmp_path / "memory.max").write_text(f"{4 * GB}\n")
+    (tmp_path / "memory.current").write_text(f"{3 * GB}\n")
+    (tmp_path / "memory.stat").write_text(f"anon {2 * GB}\ninactive_file {GB // 2}\nactive_file {GB // 4}\n")
+    assert guard._available() == (GB + GB // 2 + GB // 4, 4 * GB)
+
+
+async def _until(condition):
+    async with asyncio.timeout(5):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("height", [1080, 2160])  # one by one, and in decode batches
+def test_batch_waits_for_memory_and_can_be_stopped(monkeypatch, height):
+    pytest.importorskip("usearch")
+    pytest.importorskip("cv2")
+    import identification_router as router
+    from scene_batch_orchestrator import SceneBatchSpec, identify_scenes_batched
+
+    monkeypatch.setattr(guard, "_paused", True)
+    specs = [SceneBatchSpec(str(i), 100, height, None) for i in range(5)]
+    done, marked, stop = [], [], []
+
+    async def compute(*args, **kwargs):
+        assert guard._in_use == 1
+        return "result"
+
+    async def mark(scene_id):
+        marked.append(scene_id)
+
+    async def run():
+        async for scene_id, result in identify_scenes_batched(specs, lambda: bool(stop), None, mark):
+            assert result == "result"
+            done.append(scene_id)
+            if len(done) == 2:
+                guard._paused = True
+
+    async def scenario():
+        task = asyncio.create_task(run())
+        await asyncio.sleep(0.05)
+        assert not done and not marked
+        guard._paused = False
+        await _until(lambda: len(done) == 2)
+        await asyncio.sleep(0.05)
+        assert guard._in_use == 0
+        stop.append(1)
+        await asyncio.wait_for(task, 5)
+
+    with patch.object(router, "_identify_scene_impl", compute), \
+         patch.object(router, "_prepare_scene_identify", AsyncMock(return_value=MagicMock())), \
+         patch.object(router, "_extract_scene_frames", AsyncMock()), \
+         patch.object(router, "_identify_scene_compute", compute):
+        asyncio.run(scenario())
+    assert done == marked == ["0", "1"]  # none left marked as started but unfinished
+
+
+def test_requests_are_refused_while_paused_and_hold_the_models(monkeypatch):
+    pytest.importorskip("usearch")
+    pytest.importorskip("cv2")
+    from fastapi import Depends, FastAPI
+    from fastapi.testclient import TestClient
+    import identification_router as router
+
+    app = FastAPI()
+
+    @app.get("/x")
+    async def x(_=Depends(router._models_for_request)):
+        return guard._in_use
+
+    client = TestClient(app)
+    with patch.object(router, "require_db_available", AsyncMock()) as load:
+        monkeypatch.setattr(guard, "_paused", True)
+        response = client.get("/x")
+        assert response.status_code == 503 and "memory" in response.json()["detail"]
+        load.assert_not_called()
+        monkeypatch.setattr(guard, "_paused", False)
+        assert client.get("/x").json() == 1
+        assert guard._in_use == 0

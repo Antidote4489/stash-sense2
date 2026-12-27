@@ -446,3 +446,19 @@ class TestProgressCoversOnlyScenesThatNeedWork:
             progresses = [p async for p in gen2.generate_all(batch_size=100, refresh_outdated=False)]
         batched.assert_not_called()
         assert progresses[-1].total_scenes == 0  # "Fingerprint Missing" never touches outdated ones
+
+
+async def test_job_stopped_while_waiting_for_memory_resumes_from_the_same_page(monkeypatch):
+    import asyncio
+    import memory_guard
+
+    gen, stash, _ = _generator()
+    scene = {"id": "1", "title": "S1", "files": [{"duration": 10, "width": 1920, "height": 1080}]}
+    stash.get_scenes_for_fingerprinting = AsyncMock(return_value=([scene], 1))
+    monkeypatch.setattr(memory_guard, "_paused", True)
+    gen.external_stop = lambda: True  # the job never gets to call request_stop() itself
+
+    async with asyncio.timeout(5):
+        progress = [p async for p in gen.generate_all(batch_size=100)][-1]
+    assert progress.status.value == "paused"
+    assert progress.processed_scenes == 0 and progress.current_offset == 0

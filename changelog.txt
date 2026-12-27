@@ -1,5 +1,12 @@
 ## 2026-12-28
 
+### 0.53.0 (sidecar)
+- Feature: face recognition pauses and unloads its models while less than 5% of RAM is free, and continues once
+  memory recovers. Change the limit with the new `MIN_FREE_MEMORY_PERCENT` environment variable (0 turns it off).
+
+### 0.44.0 (plugin)
+- Feature: running tasks and gallery scans show when they are waiting for free memory.
+
 ### 0.52.0 (sidecar)
 - Feature: identifying a single gallery now runs in the background, with progress, a stop option and the
   latest result available at any time. Scans wait their turn while another scan or GPU task is running.

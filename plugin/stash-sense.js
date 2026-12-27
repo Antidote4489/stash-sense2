@@ -1708,13 +1708,18 @@
         // into every results view (stored or fresh) via renderResults'
         // onReidentify, not just the initial prompt.
         const reidentify = async () => {
-          const settings = await SS.getSettings();
-          await this._runFullVideoIdentify(
-            modal, sceneId, settings,
-            { use_sprite: true, skip_frame_extraction: false },
-            this.FULL_VIDEO_STEPS.cached,
-            { onReidentify: reidentify },
-          );
+          try {
+            const settings = await SS.getSettings();
+            await this._runFullVideoIdentify(
+              modal, sceneId, settings,
+              { use_sprite: true, skip_frame_extraction: false },
+              this.FULL_VIDEO_STEPS.cached,
+              { onReidentify: reidentify },
+            );
+          } catch (error) {
+            console.error(`[${SS.PLUGIN_NAME}] Full video analysis failed:`, error);
+            this.showError(modal, error.message);
+          }
         };
 
         try {
@@ -2794,15 +2799,19 @@
 
       renderGalleryProgress(modal, status, galleryId) {
         const { done, total, waiting_for: waitingFor } = status;
+        const lowMemory = waitingFor === 'free memory';
         const pct = total ? Math.floor((done / total) * 100) : 0;
         const minutes = Math.ceil((status.eta_seconds || 0) / 60);
         const eta = !status.eta_seconds ? ''
           : `, about ${minutes >= 60 ? `${Math.floor(minutes / 60)} h ${minutes % 60} min` : `${minutes} min`} left`;
         this.updateLoading(
           modal,
-          waitingFor ? `Waiting for ${waitingFor} to finish...`
+          lowMemory ? `Waiting for free memory...${total ? ` (${done} of ${total} images done)` : ''}`
+            : waitingFor ? `Waiting for ${waitingFor} to finish...`
             : total ? `Scanning image ${done + 1} of ${total} (${pct}%)${eta}` : 'Preparing the scan...',
-          'You can close this window or leave the page. The scan keeps running; open it again with the same button.',
+          lowMemory
+            ? 'The system is almost out of memory. The scan continues by itself once more is free. You can close this window or leave the page.'
+            : 'You can close this window or leave the page. The scan keeps running; open it again with the same button.',
         );
 
         let box = modal.querySelector('.ss-gallery-scan-progress');
@@ -2826,7 +2835,7 @@
           });
           modal.querySelector('.ss-loading').appendChild(box);
         }
-        box.querySelector('.ss-progress-bar-container').style.display = waitingFor ? 'none' : '';
+        box.querySelector('.ss-progress-bar-container').style.display = waitingFor && !(lowMemory && total) ? 'none' : '';
         box.querySelector('.ss-progress-bar').style.width = `${pct}%`;
       },
 

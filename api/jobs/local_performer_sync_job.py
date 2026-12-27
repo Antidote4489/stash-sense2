@@ -65,10 +65,11 @@ import os
 import queue
 import threading
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import httpx
 
+import memory_guard
 from base_job import BaseJob, JobContext
 from config import DatabaseConfig
 from embeddings import (
@@ -146,6 +147,10 @@ async def _fetch_one(
             await asyncio.to_thread(event_queue.put, ("no_image", performer_id, position, None))
             return
 
+        # Embedding is on hold while memory is low; don't pile up images for it.
+        if not await memory_guard.wait(stop_event.is_set):
+            return  # like above: position stays incomplete
+
         try:
             resp = await client.get(
                 stash_image_fetch_url(image_path, stash),
@@ -189,15 +194,29 @@ async def _produce(
     event_queue.put(("producer_done", None, None, None))
 
 
-def _embed_worker(embed_queue: "queue.Queue", event_queue: "queue.Queue") -> None:
+def _embed_worker(
+    embed_queue: "queue.Queue", event_queue: "queue.Queue", should_stop: Callable[[], bool],
+) -> None:
     """Runs in its own OS thread with its own FaceEmbeddingGenerator --
     pulls fetched images off embed_queue, does detect+embed, and reports
     the outcome onto event_queue for the coordinator to apply."""
-    generator = FaceEmbeddingGenerator()
+    generator = None
     while True:
-        item = embed_queue.get()
+        try:
+            # Timeout: an idle worker must notice low memory too, to free its models.
+            item = embed_queue.get(timeout=0.5)
+        except queue.Empty:
+            item = ()
         if item is None:
             break
+        if memory_guard.is_paused():
+            generator = faces = best_face = None  # the memory guard can't unload this worker's own models
+            if not memory_guard.wait_blocking(should_stop):
+                break  # `item` is not reported, so its position stays incomplete and is picked up on resume
+        if not item:
+            continue
+        if generator is None:
+            generator = FaceEmbeddingGenerator()
         performer_id, position, image_bytes, fingerprint, meta = item
         try:
             image = load_image(image_bytes)
@@ -324,7 +343,7 @@ class LocalPerformerSyncJob(BaseJob):
         stop_event = threading.Event()
 
         embed_threads = [
-            threading.Thread(target=_embed_worker, args=(embed_queue, event_queue), daemon=True)
+            threading.Thread(target=_embed_worker, args=(embed_queue, event_queue, context.is_stop_requested), daemon=True)
             for _ in range(EMBED_WORKERS)
         ]
         for t in embed_threads:
@@ -371,9 +390,13 @@ class LocalPerformerSyncJob(BaseJob):
                 producer_finished = True
                 for _ in range(EMBED_WORKERS):
                     embed_queue.put(None)
-                continue
             if kind == "worker_done":
                 worker_sentinels += 1
+                # Workers only quit before the producer if stopped while memory is
+                # low; no other event may arrive then to pass the stop on.
+                if context.is_stop_requested():
+                    stop_event.set()
+            if kind in ("producer_done", "worker_done"):
                 if producer_finished and worker_sentinels >= EMBED_WORKERS:
                     break
                 continue

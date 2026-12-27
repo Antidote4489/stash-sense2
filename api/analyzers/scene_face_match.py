@@ -33,6 +33,7 @@ from typing import Optional
 
 from fastapi import HTTPException
 
+import memory_guard
 from scene_matcher import match_universal_id as _match_universal_id
 
 from .base import BaseAnalyzer, AnalysisResult
@@ -120,6 +121,8 @@ class SceneFaceMatchAnalyzer(BaseAnalyzer):
         from identification_router import require_db_available, SceneIdentifyRequest
         from scene_batch_orchestrator import SceneBatchSpec, identify_scenes_batched
 
+        if not await memory_guard.wait(self.is_stop_requested):
+            return AnalysisResult(0, 0, interrupted=True)
         try:
             await require_db_available()
         except HTTPException as e:

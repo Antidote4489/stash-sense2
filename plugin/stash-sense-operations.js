@@ -49,6 +49,7 @@
 
   let pollInterval = null;
   let jobTypes = null;
+  let waitingForMemory = false;  // from the latest queue status; older sidecars don't send it
   let historyExpanded = true;
   let historyPage = 0;  // 0-based page of the History list; survives the 3 s re-render
   const HISTORY_PAGE_SIZE = 10;
@@ -80,7 +81,8 @@
     const now = Date.now();
     const activeIds = new Set();
     for (const job of jobs) {
-      if (job.status !== 'running' || job.items_processed == null) continue;
+      // Samples from a pause would distort the ETA after it
+      if (job.status !== 'running' || job.items_processed == null || isWaitingForMemory(job)) continue;
       activeIds.add(job.id);
       const history = progressHistory.get(job.id) || [];
       history.push({ t: now, processed: job.items_processed });
@@ -94,6 +96,12 @@
     for (const id of progressHistory.keys()) {
       if (!activeIds.has(id)) progressHistory.delete(id);
     }
+  }
+
+  // Only face recognition jobs pause, and those are the ones classified as GPU
+  function isWaitingForMemory(job) {
+    return waitingForMemory && job.status === 'running'
+      && jobTypes?.find(t => t.type_id === job.type)?.resource === 'gpu';
   }
 
   function ensurePolling(container) {
@@ -138,6 +146,7 @@
   }
 
   function renderContent(container, status, jobs) {
+    waitingForMemory = !!status.waiting_for_memory;
     recordProgressSamples(jobs);
 
     container.innerHTML = '';
@@ -330,6 +339,7 @@
     card.appendChild(headerRow);
 
     // Progress bar for active jobs
+    const isWaiting = isWaitingForMemory(job);
     if (isActive && job.items_total && job.items_total > 0) {
       const pct = Math.round((job.items_processed / job.items_total) * 100);
       const progressWrap = SS.createElement('div', { className: 'ss-progress-wrap' });
@@ -341,7 +351,7 @@
       progressBar.appendChild(progressFill);
       progressWrap.appendChild(progressBar);
       const eta = getETA(job);
-      const etaText = eta ? ` \u00b7 ${eta} remaining` : '';
+      const etaText = isWaiting ? ' \u00b7 Waiting for free memory' : eta ? ` \u00b7 ${eta} remaining` : '';
       const labelText = job.progress_label ? ` \u00b7 ${job.progress_label}` : '';
       progressWrap.appendChild(SS.createElement('span', {
         className: 'ss-ops-progress-text',
@@ -356,9 +366,16 @@
       const indeterminateLabelText = job.progress_label ? ` \u00b7 ${job.progress_label}` : '';
       progressWrap.appendChild(SS.createElement('span', {
         className: 'ss-ops-progress-text',
-        textContent: `Analyzing${indeterminateLabelText}\u2026`,
+        textContent: `${isWaiting ? 'Waiting for free memory' : 'Analyzing'}${indeterminateLabelText}\u2026`,
       }));
       card.appendChild(progressWrap);
+    }
+
+    if (isWaiting) {
+      card.appendChild(SS.createElement('div', {
+        className: 'ss-job-result',
+        textContent: 'The system is almost out of memory. This task is paused and continues by itself once more is free.',
+      }));
     }
 
     // Meta row

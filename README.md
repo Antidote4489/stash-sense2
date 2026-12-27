@@ -165,6 +165,7 @@ On first use the script opens its settings (afterwards: click the manager's tool
 | `STASH_API_KEY` | Yes | — | Stash API key (Settings > Security > API Key) |
 | `FFMPEG_HWACCEL` | No | `none` | ffmpeg hardware acceleration for frame extraction. See [ffmpeg Hardware Acceleration](#ffmpeg-hardware-acceleration) below. |
 | `DETECTION_POOL_SIZE` | No | `3` | Number of face-detection model copies kept loaded. Set to `1` on low-memory devices to save about 680MB RAM on CPU, at the cost of slower scene scans. Add it to your compose file's `environment:` section. |
+| `MIN_FREE_MEMORY_PERCENT` | No | `5` | Pause face recognition and unload its models while less than this much of the system's RAM (or of the container's memory limit) is available. Tasks continue by themselves once there is enough again. `0` turns this off. |
 
 Additional performance and recognition settings are configurable via the **Settings** tab in the plugin UI. The sidecar auto-tunes defaults based on your hardware. Stash-box API keys are auto-discovered from your Stash instance's configured metadata providers (Settings > Metadata Providers).
 

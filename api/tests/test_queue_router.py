@@ -84,6 +84,18 @@ class TestQueueRouter:
         assert resp.status_code == 200
         assert resp.json()["type"] == "duplicate_performer"
 
+    @pytest.mark.parametrize("job_type, paused, expected", [
+        ("fingerprint_generation", True, True),
+        ("fingerprint_generation", False, False),
+        ("duplicate_performer", True, False),
+    ])
+    def test_status_waiting_for_memory(self, client, db, monkeypatch, job_type, paused, expected):
+        monkeypatch.setattr("memory_guard.is_paused", lambda: paused)
+        job_id = client.post("/queue", json={"type": job_type}).json()["job_id"]
+        assert client.get("/queue/status").json()["waiting_for_memory"] is False  # only queued
+        db.start_job(job_id)
+        assert client.get("/queue/status").json()["waiting_for_memory"] is expected
+
     def test_cancel_job(self, client):
         resp = client.post("/queue", json={"type": "duplicate_performer", "triggered_by": "user"})
         job_id = resp.json()["job_id"]

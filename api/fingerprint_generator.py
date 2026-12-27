@@ -30,10 +30,11 @@ import httpx
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Optional, AsyncIterator
+from typing import TYPE_CHECKING, Callable, Optional, AsyncIterator
 from enum import Enum
 
 import face_config
+import memory_guard
 
 if TYPE_CHECKING:
     from stash_client_unified import StashClientUnified
@@ -153,6 +154,9 @@ class SceneFingerprintGenerator:
         # State
         self._status = GeneratorStatus.IDLE
         self._stop_requested = False
+        # The job's own stop signal, polled while waiting for free memory: no progress is yielded
+        # then, so the job gets no chance to call request_stop().
+        self.external_stop: Callable[[], bool] = lambda: False
         # Scene ids still to fingerprint in the current generate_all() run; drained as scenes
         # finish so the paging loop can stop as soon as the last needed scene is done.
         self._remaining_ids: set[int] = set()
@@ -183,6 +187,11 @@ class SceneFingerprintGenerator:
             self._status = GeneratorStatus.STOPPING
             self._progress.status = GeneratorStatus.STOPPING
             logger.info("Stop requested, will finish current scene")
+
+    def _should_stop(self) -> bool:
+        if self.external_stop():
+            self.request_stop()
+        return self._stop_requested
 
     async def _get_scenes_with_retry(self, limit: int, offset: int) -> tuple[list, int]:
         """One page of scenes from Stash, retried through a brief outage (see _with_stash_retry)."""
@@ -453,7 +462,7 @@ class SceneFingerprintGenerator:
 
                     async for scene_id_str, outcome in identify_scenes_batched(
                         first_pass_specs,
-                        is_stop_requested=lambda: self._stop_requested,
+                        is_stop_requested=self._should_stop,
                         before_scene=require_db_available,
                         on_scene_start=self._mark_scene_started,
                     ):
@@ -483,7 +492,7 @@ class SceneFingerprintGenerator:
                         )
                         async for scene_id_str, outcome in identify_scenes_batched(
                             retry_specs,
-                            is_stop_requested=lambda: self._stop_requested,
+                            is_stop_requested=self._should_stop,
                             before_scene=require_db_available,
                             on_scene_start=self._mark_scene_started,
                         ):
@@ -511,6 +520,9 @@ class SceneFingerprintGenerator:
                             scene_id, scene_titles[scene_id], result, batch_successful, batch_failed,
                         )
                         yield self._progress
+
+                if self._stop_requested:
+                    break  # this page may be unfinished, so resume from its start
 
                 offset += batch_size
                 self._progress.current_offset = offset
@@ -775,8 +787,10 @@ class SceneFingerprintGenerator:
             # calling _identify_scene_impl directly bypasses the FastAPI
             # Depends() that normally re-touches the idle-unload timer on
             # every request, so this must be re-checked on every call.
-            await require_db_available()
-            response = await _identify_scene_impl(request)
+            await memory_guard.wait()
+            with memory_guard.in_use():
+                await require_db_available()
+                response = await _identify_scene_impl(request)
         except Exception as e:
             return self._response_to_result(scene_id, e)
 

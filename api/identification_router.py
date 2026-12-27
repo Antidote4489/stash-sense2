@@ -22,6 +22,7 @@ from PIL import Image
 from pydantic import BaseModel, Field
 
 import face_config
+import memory_guard
 from recognizer import FaceRecognizer, PerformerMatch, RecognitionResult
 from embeddings import load_image, DetectedFace, FaceEmbedding, gpu_compute_lock
 from frame_extractor import (
@@ -446,8 +447,23 @@ async def require_db_available():
 # ==================== Route Handlers ====================
 
 
+def _refuse_if_low_memory():
+    if memory_guard.is_paused():
+        raise HTTPException(
+            status_code=503,
+            detail="The system is almost out of memory. Try again once more memory is free.",
+        )
+
+
+async def _models_for_request(_=Depends(_refuse_if_low_memory)):
+    """Keeps the models loaded until the request is answered."""
+    with memory_guard.in_use():
+        await require_db_available()
+        yield
+
+
 @router.post("/identify", response_model=IdentifyResponse)
-async def identify_performers(request: IdentifyRequest, _=Depends(require_db_available)):
+async def identify_performers(request: IdentifyRequest, _=Depends(_models_for_request)):
     """
     Identify performers in an image.
 
@@ -517,7 +533,7 @@ async def identify_from_url(
     url: str = Query(..., description="Image URL to analyze"),
     top_k: int = Query(5, ge=1, le=20),
     max_distance: float = Query(0.6, ge=0.0, le=2.0),
-    _=Depends(require_db_available),
+    _=Depends(_models_for_request),
 ):
     """Convenience endpoint to identify from URL via query params."""
     return await identify_performers(
@@ -526,7 +542,7 @@ async def identify_from_url(
 
 
 @router.post("/identify/image", response_model=IdentifyResponse)
-async def identify_image(request: ImageIdentifyRequest, _=Depends(require_db_available)):
+async def identify_image(request: ImageIdentifyRequest, _=Depends(_models_for_request)):
     """
     Identify performers in a Stash image by image ID.
     Fetches the image from Stash, runs face recognition, and stores fingerprint.
@@ -608,7 +624,9 @@ async def identify_image(request: ImageIdentifyRequest, _=Depends(require_db_ava
 
 
 @router.post("/identify/gallery", response_model=GalleryIdentifyResponse)
-async def identify_gallery(request: GalleryIdentifyRequest, _=Depends(require_db_available)):
+async def identify_gallery(
+    request: GalleryIdentifyRequest, _=Depends(_refuse_if_low_memory), __=Depends(require_db_available),
+):
     """
     Identify all performers across a gallery.
     Processes each image, aggregates results per-performer, and stores fingerprints.
@@ -682,7 +700,7 @@ async def get_gallery_scan_status(gallery_id: str):
         if scan.done and scan.started:
             eta = (time.time() - scan.started) / scan.done * (scan.total - scan.done)
         return GalleryScanStatus(
-            running=True, waiting_for=scan.waiting_for, manual=scan.manual, done=scan.done, total=scan.total, eta_seconds=eta,
+            running=True, waiting_for="free memory" if memory_guard.is_paused() else scan.waiting_for, manual=scan.manual, done=scan.done, total=scan.total, eta_seconds=eta,
         )
     result, finished_at = get_rec_db().get_gallery_result(gallery_id)
     return GalleryScanStatus(
@@ -719,7 +737,8 @@ def _register_gallery_scan(gallery_id: str, scan: _GalleryScan) -> None:
 
 async def _run_manual_gallery_scan(gallery_id: str, scan: _GalleryScan) -> None:
     try:
-        await require_db_available()
+        if await memory_guard.wait(lambda: scan.stop):
+            await require_db_available()
         result = await identify_gallery_images(GalleryIdentifyRequest(gallery_id=gallery_id), scan=scan)
         if result.total_images and not result.images_processed and not scan.stop:
             scan.error = result.errors[0] if result.errors else "No image could be read"
@@ -819,7 +838,7 @@ async def _scan_gallery_images(
     headers = {"ApiKey": api_key} if api_key else {}
     async with httpx.AsyncClient(timeout=30.0) as client:
         for i, img in enumerate(images):
-            if should_stop():
+            if should_stop() or not await memory_guard.wait(should_stop):
                 incomplete = True
                 break
             on_image(i, total_images)
@@ -837,16 +856,17 @@ async def _scan_gallery_images(
 
                 # Per image, not just per request: keeps the idle timer from
                 # unloading the models mid-scan, and reloads them if they were.
-                await require_db_available()
-                async with _gpu_compute_lock():
-                    # Off the event loop, so the sidecar keeps responding during a long scan
-                    results = await asyncio.to_thread(
-                        _recognizer.recognize_image,
-                        image,
-                        top_k=request.top_k,
-                        max_distance=request.max_distance,
-                        min_face_confidence=request.min_face_confidence,
-                    )
+                with memory_guard.in_use():
+                    await require_db_available()
+                    async with _gpu_compute_lock():
+                        # Off the event loop, so the sidecar keeps responding during a long scan
+                        results = await asyncio.to_thread(
+                            _recognizer.recognize_image,
+                            image,
+                            top_k=request.top_k,
+                            max_distance=request.max_distance,
+                            min_face_confidence=request.min_face_confidence,
+                        )
 
                 img_h, img_w = image.shape[:2]
                 total_faces += len(results)
@@ -1333,7 +1353,7 @@ async def _identify_scene_from_cache(
 
 
 @router.post("/identify/scene", response_model=SceneIdentifyResponse)
-async def identify_scene(request: SceneIdentifyRequest, _=Depends(require_db_available)):
+async def identify_scene(request: SceneIdentifyRequest, _=Depends(_models_for_request)):
     """
     Identify all performers in a scene using ffmpeg frame extraction.
 

@@ -345,3 +345,19 @@ async def test_manual_scan_waits_for_other_gpu_tasks(db, manual):
         await _settle()
         assert (await ident.get_gallery_scan_status("1")).waiting_for is None
         await _finish(gate)
+
+
+async def test_scan_pauses_while_memory_is_low(db, manual, monkeypatch):
+    import memory_guard
+    gate, _ = manual
+    monkeypatch.setattr(memory_guard, "_paused", True)
+    await ident.start_gallery_scan("1")
+    await _settle()
+    status = await ident.get_gallery_scan_status("1")
+    assert status.running and status.waiting_for == "free memory"
+    memory_guard._paused = False
+    async with asyncio.timeout(5):
+        while (await ident.get_gallery_scan_status("1")).waiting_for:
+            await asyncio.sleep(0.05)
+    await _finish(gate)
+    assert (await ident.get_gallery_scan_status("1")).result

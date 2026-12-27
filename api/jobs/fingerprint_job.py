@@ -75,6 +75,7 @@ class FingerprintGenerationJob(BaseJob):
             rec_db=db,
             db_version=db_version,
         )
+        generator.external_stop = context.is_stop_requested
 
         # When resuming from a crash cursor, skip scenes that previously errored out
         # so a permanently-broken scene cannot block the job indefinitely.
