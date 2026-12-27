@@ -49,4 +49,6 @@ jobs:
           python-version: "3.11"
       - run: pip install pip-audit
       - name: Audit CI dependencies
-        run: pip-audit -r requirements.ci.txt
+        # CVE-2026-137940: pillow's ImageMath, which is not used here. No fixed
+        # release as of 13.0.0; drop the exception once there is one.
+        run: pip-audit -r requirements.ci.txt --ignore-vuln CVE-2026-137940
