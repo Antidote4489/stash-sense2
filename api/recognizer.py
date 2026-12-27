@@ -3,6 +3,7 @@
 Matches detected faces against the pre-built performer database.
 """
 import json
+import os
 import queue
 import threading
 from pathlib import Path
@@ -28,7 +29,8 @@ from stashbox_connection_manager import get_connection_manager
 # sessions instead of one. Deliberately modest -- unlike a bounded batch
 # job, this is a permanent VRAM/session cost for as long as the sidecar
 # runs; raise only after checking real headroom (e.g. `rocm-smi --showmemuse`).
-DETECTION_POOL_SIZE = 3
+# Override with the DETECTION_POOL_SIZE env var; 1 saves ~680MB RAM on CPU.
+DETECTION_POOL_SIZE = max(1, int(os.environ.get("DETECTION_POOL_SIZE", "3")))
 
 # SCRFD's detection head uses feature-pyramid strides up to 32 -- det_size
 # must be a multiple of this. See set_det_size_for_dims() below.
@@ -138,7 +140,15 @@ class FaceRecognizer:
         # Load index
         print(f"Loading embedding index from {db_config.embedding_index_path}...")
         self.index = Index(ndim=512, metric="cos")
-        self.index.load(str(db_config.embedding_index_path))
+        # Memory-mapped, not load()ed: ~1.5GB stays in reclaimable page cache.
+        # Writers must replace this file, never overwrite it in place.
+        # Read it through once so searches hit the page cache: cold, each one is
+        # ~1000 random disk reads (3-15s per face measured on a slow disk).
+        # Limitation: the kernel can still evict it; use load() if RAM allows.
+        with open(db_config.embedding_index_path, "rb") as f:
+            while f.read(16 * 1024 * 1024):
+                pass
+        self.index.view(str(db_config.embedding_index_path))
 
         # Load metadata
         print(f"Loading faces mapping from {db_config.faces_json_path}...")

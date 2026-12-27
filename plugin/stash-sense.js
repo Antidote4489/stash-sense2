@@ -453,7 +453,7 @@
         if (!others.length) return false;
 
         const isAlt = actions.classList.contains('ss-alt-match-actions');
-        const onWhat = trigger.dataset.imageId ? 'image' : 'scene';
+        const onWhat = trigger.dataset.galleryId ? 'gallery' : (trigger.dataset.imageId ? 'image' : 'scene');
         actions.innerHTML = `<span class="ss-local-status ss-already-tagged">${isAlt ? 'Already tagged' : `Already tagged on ${onWhat}`}</span>`;
         // The "Add as..." search panel sits next to the actions, not inside them.
         modal.querySelectorAll('.ss-search-panel').forEach((panel) => {
@@ -1270,7 +1270,11 @@
 
             // A UUID search only has something to find once the
             // stash_id link above has actually been written.
-            const success = staged
+            // Gallery results set the performer themselves (the sidecar's link
+            // endpoint only knows scenes and images) -- see renderGalleryResults.
+            const success = triggerBtn._onLinked
+              ? await triggerBtn._onLinked(performerId, performerName, updateMeta ? stashdbId : undefined)
+              : staged
               ? await self._selectPerformerInPendingForm(performerId, {
                   name: performerName,
                   stashdbId: updateMeta ? stashdbId : undefined,
@@ -2699,6 +2703,38 @@
         }
       },
 
+      // Create the performer behind a "Add to Stash + Gallery" button in the
+      // library, without assigning it to anything. Same operations, timeout
+      // and timed-out recovery as the scene/image create handlers above.
+      async _createPerformerFromButton(btn) {
+        const { endpoint, stashdbId, source, name, country, imageUrl, catalogueUrl, profileUrl, originalName } = btn.dataset;
+        const settings = await SS.getSettings();
+        try {
+          const result = await this._withTimeout(
+            source
+              ? SS.runPluginOperation('create_performer_from_catalogue', {
+                  source, name, country: country || undefined,
+                  image_url: imageUrl || undefined, catalogue_url: catalogueUrl || undefined,
+                  profile_url: profileUrl || undefined,
+                  original_name: originalName || undefined,
+                  sidecar_url: settings.sidecarUrl,
+                })
+              : SS.runPluginOperation('create_performer_from_stashbox', {
+                  endpoint, stashdb_id: stashdbId, sidecar_url: settings.sidecarUrl,
+                }),
+            45000,
+            'Create performer operation timed out',
+          );
+          if (result.error) throw new Error(result.error);
+          return { id: result.performer_id, name: result.name };
+        } catch (err) {
+          if (source || !(err?.message || '').toLowerCase().includes('timed out')) throw err;
+          const found = await SS.findPerformerByStashDBId(stashdbId, this._stashboxGraphqlUrl(endpoint));
+          if (!found?.id) throw err;
+          return found;
+        }
+      },
+
       async handleIdentifyGallery() {
         const route = SS.getRoute();
         if (route.type !== 'gallery') return;
@@ -2769,10 +2805,12 @@
           const galEndpoint = performer.endpoint || 'stashdb.org';
           const galStashboxUrl = this._stashboxPerformerUrl(galEndpoint, performer.performer_id);
           const galGraphqlUrl = this._stashboxGraphqlUrl(galEndpoint);
-          const localPerformer = await this._resolveLibraryPerformer(
-            { local_performer_id: performer.local_performer_id, stashdb_id: performer.performer_id, name: performer.name, disambiguation: performer.disambiguation },
-            galGraphqlUrl,
-          );
+          const match = { ...performer, stashdb_id: performer.performer_id };
+          const localPerformer = await this._resolveLibraryPerformer(match, galGraphqlUrl);
+          const esc = (s) => SS.escapeHtml(String(s ?? ''));
+          const galleryAttrs = `data-stashdb-id="${esc(performer.performer_id)}"
+                              data-gallery-id="${galleryId}"
+                              data-image-ids='${JSON.stringify(performer.image_ids)}'`;
 
           personDiv.innerHTML = `
             <div class="ss-person-header">
@@ -2787,36 +2825,39 @@
                 <div class="ss-confidence ${confidenceClass}">${confidence}% match</div>
                 ${performer.country ? `<div class="ss-country">${performer.country}</div>` : ''}
                 <div class="ss-links">
-                  ${this._matchLinksHtml(
-                    { local_performer_id: performer.local_performer_id, stashdb_id: performer.performer_id },
-                    galStashboxUrl, galEndpoint, localPerformer,
-                  )}
+                  ${this._matchLinksHtml(match, galStashboxUrl, galEndpoint, localPerformer)}
                 </div>
-                ${localPerformer ? `
-                  <div class="ss-gallery-performer-actions" data-performer-id="${localPerformer.id}" data-stashdb-id="${performer.performer_id}">
-                    <div class="ss-gallery-tag-toggle">
-                      <label class="ss-toggle-label">
-                        <input type="checkbox" class="ss-tag-images-toggle" />
-                        <span>Also tag individual images</span>
-                      </label>
-                    </div>
-                    <div class="ss-actions">
+                <div class="ss-gallery-performer-actions">
+                  <div class="ss-gallery-tag-toggle">
+                    <label class="ss-toggle-label">
+                      <input type="checkbox" class="ss-tag-images-toggle" />
+                      <span>Also tag individual images</span>
+                    </label>
+                  </div>
+                  <div class="ss-actions">
+                    ${localPerformer ? `
                       <button class="ss-btn ss-btn-add ss-gallery-accept-btn"
                               data-performer-id="${localPerformer.id}"
-                              data-performer-name="${SS.escapeHtml ? SS.escapeHtml(localPerformer.name) : localPerformer.name}"
-                              data-stashdb-id="${performer.performer_id || ''}"
-                              data-gallery-id="${galleryId}"
-                              data-image-ids='${JSON.stringify(performer.image_ids)}'>
+                              data-performer-name="${esc(localPerformer.name)}"
+                              ${galleryAttrs}>
                         Add to Gallery
                       </button>
-                      <span class="ss-local-status">In library as: ${localPerformer.name}${SS.disambHtml(localPerformer.disambiguation)}</span>
-                    </div>
+                      <span class="ss-local-status">In library as: ${esc(localPerformer.name)}${SS.disambHtml(localPerformer.disambiguation)}</span>
+                    ` : `
+                      <button class="ss-btn ss-btn-create ss-gallery-accept-btn"
+                              data-endpoint="${esc(galEndpoint)}"
+                              ${galleryAttrs}${this._catalogueDataAttrs(match)}>
+                        Add to Stash + Gallery
+                      </button>
+                      <button class="ss-btn ss-btn-link-as"
+                              data-endpoint="${esc(galEndpoint)}"
+                              ${galleryAttrs}${this._catalogueDataAttrs(match)}>
+                        Add as...
+                      </button>
+                      <span class="ss-local-status ss-not-in-library">Not in library</span>
+                    `}
                   </div>
-                ` : `
-                  <div class="ss-actions">
-                    <span class="ss-local-status ss-not-in-library">Not in library</span>
-                  </div>
-                `}
+                </div>
               </div>
             </div>
           `;
@@ -2826,10 +2867,12 @@
 
         let bulkAcceptInProgress = false;
 
-        const runGalleryAccept = async (btn, deferFinish = false) => {
-          const performerId = btn.dataset.performerId;
-          const performerName = btn.dataset.performerName;
-          const stashdbId = btn.dataset.stashdbId;
+        const wantsImageTags = (btn) => btn.closest('.ss-gallery-performer-actions')
+          ?.querySelector('.ss-tag-images-toggle')?.checked || false;
+
+        // Set one library performer on the gallery and, if ticked, on every
+        // image it was found in.
+        const applyToGallery = async (btn, performerId, performerName, stashdbId) => {
           const targetGalleryId = btn.dataset.galleryId;
           let imageIds;
           try {
@@ -2837,34 +2880,57 @@
           } catch (_) {
             imageIds = [];
           }
-          const tagImages = btn.closest('.ss-gallery-performer-actions')
-            ?.querySelector('.ss-tag-images-toggle')?.checked || false;
-
-          btn.disabled = true;
-          btn.textContent = 'Adding...';
 
           // Only the gallery-level add needs the staged/direct branch --
           // no Image edit form can be open while viewing gallery results,
           // so per-image tagging below always mutates directly.
           const staged = !!this._findSaveButton();
-          let success = staged
+          const success = staged
             ? await this._selectPerformerInPendingForm(performerId, { name: performerName, stashdbId })
             : await this.addPerformerToGallery(targetGalleryId, performerId);
 
-          if (success && tagImages) {
+          if (success && wantsImageTags(btn)) {
             btn.textContent = 'Tagging images...';
             for (const imgId of imageIds) {
               await this.addPerformerToImage(imgId, performerId);
             }
           }
+          return success;
+        };
+
+        const runGalleryAccept = async (btn, deferFinish = false) => {
+          const staged = !!this._findSaveButton();
+          btn.disabled = true;
+
+          if (!btn.dataset.performerId) {
+            btn.textContent = 'Creating...';
+            try {
+              const created = await this._createPerformerFromButton(btn);
+              // Kept on the button, so a retry after a failed add below
+              // doesn't try to create the same performer again.
+              btn.dataset.performerId = created.id;
+              btn.dataset.performerName = created.name || '';
+            } catch (err) {
+              btn.textContent = 'Failed';
+              btn.classList.add('ss-btn-error');
+              btn.disabled = false;
+              this._showButtonError(btn, err);
+              console.error('Failed to create performer:', err);
+              return false;
+            }
+          }
+
+          btn.textContent = 'Adding...';
+          const success = await applyToGallery(
+            btn, btn.dataset.performerId, btn.dataset.performerName, btn.dataset.stashdbId,
+          );
 
           if (success) {
-            btn.textContent = tagImages
-              ? `${staged ? 'Added to form' : 'Added to gallery'} + ${imageIds.length} images`
-              : (staged ? 'Added to form' : 'Added to gallery!');
+            btn.textContent = `${staged ? 'Added to form' : 'Added to gallery'}${wantsImageTags(btn) ? ' + images' : ''}`;
+            btn.classList.remove('ss-btn-error');
             btn.classList.add('ss-btn-success');
             if (!deferFinish && !bulkAcceptInProgress) {
-              await this._finishMutation(modal, { staged });
+              await this._finishMutation(modal, { staged, trigger: btn });
             }
           } else {
             btn.textContent = staged ? 'Could not add automatically' : 'Failed';
@@ -2879,6 +2945,19 @@
         resultsDiv.querySelectorAll('.ss-gallery-accept-btn').forEach(btn => {
           btn.addEventListener('click', async () => {
             await runGalleryAccept(btn, false);
+          });
+        });
+
+        // "Add as...": link the match to an existing library performer instead
+        resultsDiv.querySelectorAll('.ss-btn-link-as').forEach(btn => {
+          btn._onLinked = async (performerId, name, stashdbId) => {
+            const ok = await applyToGallery(btn, performerId, name, stashdbId);
+            if (!ok && !this._findSaveButton()) throw new Error('Could not add the performer to the gallery');
+            return ok;
+          };
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            this._openSearchPanel(btn);
           });
         });
 

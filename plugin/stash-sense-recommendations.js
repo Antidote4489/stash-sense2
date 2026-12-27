@@ -355,6 +355,23 @@
       return apiCall('rec_undismiss_scene_face_match', { rec_id: recId });
     },
 
+    // resolutions: Map<key, {resolvedPerformerId?, forceCreate?}>, see acceptSceneFaceMatches
+    async acceptGalleryFaceMatches(recId, keys, tagImages, resolutions = new Map()) {
+      return apiCall('rec_accept_gallery_face_matches', {
+        recommendation_id: recId,
+        tag_images: tagImages,
+        selections: keys.map(key => ({
+          key,
+          resolved_performer_id: resolutions.get(key)?.resolvedPerformerId,
+          force_create: !!resolutions.get(key)?.forceCreate,
+        })),
+      });
+    },
+
+    async setGalleryCandidateDismissed(recId, key, dismissed) {
+      return apiCall('rec_set_gallery_candidate_dismissed', { recommendation_id: recId, key, dismissed });
+    },
+
     async getSceneFaceMatchPerformerCounts(limit = 20, offset = 0) {
       return apiCall('rec_scene_face_match_performer_counts', { limit, offset });
     },
@@ -507,7 +524,7 @@
   const REC_TYPES = [
     'duplicate_performer', 'duplicate_scenes', 'duplicate_scene_files',
     'upstream_performer_changes', 'upstream_tag_changes', 'upstream_studio_changes',
-    'upstream_scene_changes', 'scene_fingerprint_match', 'scene_face_match',
+    'upstream_scene_changes', 'scene_fingerprint_match', 'scene_face_match', 'gallery_face_match',
   ];
 
   const VIEW_DEPTH = { dashboard: 0, list: 1, detail: 2 };
@@ -888,6 +905,11 @@
           title: 'Face Recommendations',
           icon: `<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4zm9-6l1.5-3L24 4l-1.5-1L21 0l-1 1.5L18 3l1.5 1L21 8zm-3.5-1.5L19 3l-1.5-.5L17 1l-.5 1.5L15 3l1.5.5L17 5z"/></svg>`,
           description: 'Performers identified in scenes that have none assigned yet',
+        },
+        gallery_face_match: {
+          title: 'Gallery Face Recommendations',
+          icon: `<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M22 16V4c0-1.1-.9-2-2-2H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2zm-11-4l2.03 2.71L16 11l4 5H8l3-4zM2 6v14c0 1.1.9 2 2 2h14v-2H4V6H2z"/></svg>`,
+          description: 'Performers identified in galleries that have none assigned yet',
         },
       };
 
@@ -1795,6 +1817,7 @@
       upstream_scene_changes: 'Upstream Scene Changes',
       scene_fingerprint_match: 'Scene Stash-Box Tagger',
       scene_face_match: 'Face Recommendations',
+      gallery_face_match: 'Gallery Face Recommendations',
     };
 
     container.innerHTML = `
@@ -2616,6 +2639,31 @@
       });
     }
 
+    if (rec.type === 'gallery_face_match') {
+      const d = details;
+      const names = (d.candidates || [])
+        .filter(c => rec.status !== 'pending' || c.status === 'pending')
+        .map(c => `${c.name}${c.disambiguation ? ` (${c.disambiguation})` : ''} ${Math.round((c.confidence || 0) * 100)}%`);
+
+      return SS.createElement('div', {
+        className: 'ss-rec-card',
+        innerHTML: `
+          <div class="ss-rec-card-header">
+            <div class="ss-rec-tag-icon">
+              <svg viewBox="0 0 24 24" width="32" height="32" fill="currentColor"><path d="M22 16V4c0-1.1-.9-2-2-2H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2zm-11-4l2.03 2.71L16 11l4 5H8l3-4zM2 6v14c0 1.1.9 2 2 2h14v-2H4V6H2z"/></svg>
+            </div>
+            <div class="ss-rec-card-info">
+              <div class="ss-rec-card-title">${escapeHtmlBreakable(d.gallery_title || `Gallery ${rec.target_id}`)}</div>
+              <div class="ss-rec-card-subtitle">
+                ${Number(d.total_images) || 0} images &middot; ${names.length} performer${names.length !== 1 ? 's' : ''}
+              </div>
+              ${names.length ? `<div class="ss-rec-card-fields">${escapeHtml(names.join(', '))}</div>` : ''}
+            </div>
+          </div>
+        `,
+      });
+    }
+
     // Fallback for unknown types
     return SS.createElement('div', {
       className: 'ss-rec-card',
@@ -2711,6 +2759,8 @@
       await renderFingerprintMatchDetail(content, rec);
     } else if (rec.type === 'scene_face_match') {
       await renderSceneFaceMatchDetail(content, rec);
+    } else if (rec.type === 'gallery_face_match') {
+      renderGalleryFaceMatchDetail(content, rec);
     } else {
       content.innerHTML = `<p>Unknown recommendation type: ${escapeHtml(rec.type)}</p>`;
     }
@@ -6669,6 +6719,233 @@
     });
   }
 
+  // Same link-building convention the manual scene-identify result view
+  // uses (stash-sense.js's _matchLinksHtml/_stashboxPerformerUrl/
+  // _localPerformerUrl): catalogue sources link to their own profile/site,
+  // a local-index match always gets a "View local performer" link (plus a
+  // stashdb.org link too if it's *also* linked to a real StashDB id --
+  // two independently-verifiable signals), everything else gets a single
+  // "View on <endpoint>" stashbox link.
+  function sceneFaceMatchLinksHtml(c) {
+    const endpoint = c.endpoint || 'stashdb.org';
+    if (c.source) {
+      const href = c.profile_url || c.catalogue_url;
+      if (!href) {
+        // Known source but no URL for it at all -- e.g. baseline data
+        // from a legacy crawler (a "pornstar" source_endpoint, seen on
+        // real data, matches no crawler in this codebase's scrape/
+        // directory -- almost certainly inherited from the original
+        // private pre-fork pipeline, which is gone) that this pipeline
+        // has no catalogue_url/profile_url pattern for. Show where the
+        // match came from as plain text instead of nothing, rather than
+        // silently omitting any source indication at all.
+        return `<span class="ss-link-disabled">Source: ${escapeHtml(c.source)}</span>`;
+      }
+      // Same "View on <domain>" convention as the manual identify flow's
+      // _matchLinksHtml (stash-sense.js) -- a real external profile_url
+      // (e.g. onlyfans.com for seekfans matches) is labeled by its own
+      // hostname rather than the generic "View profile", falling back to
+      // the source name for a catalogue_url-only match or an unparseable URL.
+      let label = `View on ${c.source}`;
+      if (c.profile_url) {
+        try {
+          label = `View on ${new URL(c.profile_url).hostname.replace(/^www\./, '')}`;
+        } catch (e) {
+          label = 'View profile';
+        }
+      }
+      return `<a href="${escapeHtml(href)}" target="_blank" rel="noopener" class="ss-link">${escapeHtml(label)}</a>`;
+    }
+    if (!c.local_performer_id) {
+      if (!c.stashdb_id) return '';
+      // Only a real stash-box endpoint is a domain (stashdb.org, fansdb.cc, ...).
+      // A catalogue source's id whose performer record couldn't be resolved
+      // arrives here as e.g. endpoint "seekfans" -- building
+      // https://seekfans/performers/<id> from that gives a dead link.
+      if (!endpoint.includes('.')) {
+        return `<span class="ss-link-disabled">Source: ${escapeHtml(endpoint)}</span>`;
+      }
+      const stashboxUrl = `https://${endpoint}/performers/${c.stashdb_id}`;
+      return `<a href="${escapeHtml(stashboxUrl)}" target="_blank" rel="noopener" class="ss-link">View on ${escapeHtml(endpoint)}</a>`;
+    }
+    const localLink = `<a href="/performers/${encodeURIComponent(c.local_performer_id)}" target="_blank" rel="noopener" class="ss-link ss-link-local">View local performer</a>`;
+    const hasStashDbLink = c.stashdb_id && c.stashdb_id !== c.local_performer_id;
+    const links = [localLink];
+    if (hasStashDbLink) {
+      const stashDbUrl = `https://stashdb.org/performers/${c.stashdb_id}`;
+      links.unshift(`<a href="${escapeHtml(stashDbUrl)}" target="_blank" rel="noopener" class="ss-link">View on stashdb.org</a>`);
+    }
+    // A local performer with no real StashDB link can still carry a
+    // catalogue source's profile URL (e.g. added from javdatabase.com) --
+    // same "View on <domain>" treatment as a catalogue-only match, see
+    // stash-sense.js's _matchLinksHtml (same convention, kept in sync).
+    if (c.profile_url) {
+      let label = 'View on source';
+      try {
+        label = `View on ${new URL(c.profile_url).hostname.replace(/^www\./, '')}`;
+      } catch (e) { /* keep generic label */ }
+      links.unshift(`<a href="${escapeHtml(c.profile_url)}" target="_blank" rel="noopener" class="ss-link">${escapeHtml(label)}</a>`);
+    }
+    return links.join(' ');
+  }
+
+  // One card per performer found in a gallery (gallery_face_match). Unlike
+  // Face Recommendations there is a single recommendation per gallery; each
+  // performer is decided on individually and the view re-renders in place
+  // until none are left. `tagImages` carries the checkbox across re-renders.
+  function renderGalleryFaceMatchDetail(container, rec, tagImages = false) {
+    const d = rec.details || {};
+    const candidates = d.candidates || [];
+    const isPending = rec.status === 'pending';
+    const pending = candidates.filter(c => c.status === 'pending');
+    const galleryId = d.gallery_id || rec.target_id;
+
+    const candidateHtml = (c, i) => {
+      const undecided = c.status === 'pending';
+      const linksHtml = sceneFaceMatchLinksHtml(c);
+      let buttons = '';
+      if (isPending && undecided) {
+        buttons = `
+          <button type="button" class="ss-btn ss-btn-tiny ss-btn-primary ss-gfm-accept-btn" data-idx="${i}">${c.local_performer_id ? 'Add' : 'Create + add'}</button>
+          <button type="button" class="ss-btn ss-btn-tiny ss-btn-secondary ss-gfm-dismiss-btn" data-idx="${i}">Dismiss</button>`;
+      } else if (isPending && c.status === 'dismissed') {
+        buttons = `<button type="button" class="ss-btn ss-btn-tiny ss-btn-secondary ss-gfm-dismiss-btn" data-idx="${i}">Undismiss</button>`;
+      }
+      return `
+        <div class="ss-sfm-person-column">
+          <div class="ss-sfm-candidate${undecided ? '' : ' ss-sfm-candidate-inactive'}">
+            <div class="ss-sfm-candidate-thumb">
+              ${c.image_url
+                ? `<img src="${escapeHtml(SS.thumbnailUrl(c.image_url))}" alt="${escapeHtml(c.name || '')}" loading="lazy" onload="if(this.naturalWidth>this.naturalHeight)this.parentElement.classList.add('ss-thumb-landscape')" onerror="window.StashSense.imgFallback(this,'performer')" />`
+                : `<img src="${SS.fallbackIconUri('performer')}" alt="" />`
+              }
+            </div>
+            <div class="ss-sfm-candidate-name">${escapeHtmlBreakable(c.name || 'Unknown')}${SS.disambHtml(c.disambiguation)}</div>
+            ${c.original_name ? `<div class="ss-sfm-candidate-original-name">aka ${escapeHtmlBreakable(c.original_name)}</div>` : ''}
+            <div class="ss-sfm-candidate-meta">
+              ${Math.round((c.confidence || 0) * 100)}% match &middot; in ${Number(c.image_count) || 0} image${c.image_count === 1 ? '' : 's'}
+              ${undecided ? '' : ` &middot; <span class="ss-sfm-candidate-status">${escapeHtml(c.status)}</span>`}
+            </div>
+            ${linksHtml ? `<div class="ss-sfm-candidate-links">${linksHtml}</div>` : ''}
+            ${buttons}
+          </div>
+        </div>
+      `;
+    };
+
+    container.innerHTML = `
+      <div class="ss-sfm-detail-header">
+        <h2>${escapeHtmlBreakable(d.gallery_title || `Gallery ${galleryId}`)}</h2>
+        <a href="/galleries/${encodeURIComponent(galleryId)}" target="_blank" rel="noopener" class="ss-btn ss-btn-add ss-btn-sm ss-sfm-open-in-stash-btn">Open Gallery &#8599;</a>
+      </div>
+      <p class="ss-detail-subtitle">
+        ${Number(d.images_processed) || 0} of ${Number(d.total_images) || 0} images scanned, ${Number(d.faces_detected) || 0} faces found
+      </p>
+      ${d.incomplete ? '<p class="ss-detail-subtitle">&#9888; Some images could not be scanned. The next run tries this gallery again.</p>' : ''}
+      <div class="ss-sfm-persons">${candidates.map(candidateHtml).join('')}</div>
+      ${isPending ? `
+        <label class="ss-toggle-label" style="margin-top:1.25rem;">
+          <input type="checkbox" id="ss-gfm-tag-images" ${tagImages ? 'checked' : ''} />
+          <span>Also tag individual images</span>
+        </label>
+        <div class="ss-sfm-detail-actions">
+          <button class="ss-btn ss-btn-primary" id="ss-gfm-accept-all-btn" ${pending.length ? '' : 'disabled'}>Accept All</button>
+          <button class="ss-btn ss-btn-secondary" id="ss-gfm-dismiss-gallery-btn">Dismiss Gallery</button>
+        </div>` : ''}
+      ${rec.status === 'dismissed' ? `
+        <div class="ss-sfm-detail-actions">
+          <button class="ss-btn ss-btn-secondary" id="ss-gfm-undismiss-gallery-btn">Undismiss Gallery</button>
+        </div>` : ''}
+    `;
+
+    const wantsTags = () => !!container.querySelector('#ss-gfm-tag-images')?.checked;
+
+    // Run one action with every button locked; a failure shows a toast and
+    // unlocks them. `action` returns falsy when the user cancelled.
+    const run = async (btn, busyText, action) => {
+      const label = btn.textContent;
+      const enabled = Array.from(container.querySelectorAll('button:not(:disabled)'));
+      enabled.forEach(b => { b.disabled = true; });
+      btn.textContent = busyText;
+      try {
+        if (await action()) return;
+      } catch (e) {
+        showToast(`Failed: ${e.message}`, 'error', 6000);
+      }
+      btn.textContent = label;
+      enabled.forEach(b => { b.disabled = false; });
+    };
+
+    // Undecided performers remain -> stay here with fresh data; otherwise the
+    // gallery has left the Pending tab, so go back to the list.
+    const afterChange = async (btn, status, doneText) => {
+      if (status !== 'pending') {
+        showSuccessAndReturn(btn, doneText, rec.id);
+        return true;
+      }
+      const keepTags = wantsTags();
+      const fresh = await RecommendationsAPI.getOne(rec.id);
+      const cached = currentState.listCache?.recommendations.find(r => r.id === rec.id);
+      if (cached) cached.details = fresh.details;
+      if (currentState.selectedRec?.id === rec.id) currentState.selectedRec = fresh;
+      renderGalleryFaceMatchDetail(container, fresh, keepTags);
+      return true;
+    };
+
+    const accept = (btn, chosen) => run(btn, 'Adding...', async () => {
+      const keys = chosen.map(c => c.key);
+      const tags = wantsTags();
+      let result = await RecommendationsAPI.acceptGalleryFaceMatches(rec.id, keys, tags);
+      if (result.success === false && result.ambiguous) {
+        const resolutionMap = await showAmbiguousPerformerModal(result.ambiguous, item => item.key);
+        if (!resolutionMap) return false; // cancelled -- nothing was applied
+        result = await RecommendationsAPI.acceptGalleryFaceMatches(rec.id, keys, tags, resolutionMap);
+      }
+      if (result.success === false) throw new Error(result.detail || 'The performers could not be added.');
+      showToast(`Added ${chosen.map(c => c.name).join(', ')}`, 'success');
+      return afterChange(btn, result.status, 'Added!');
+    });
+
+    container.querySelectorAll('.ss-gfm-accept-btn').forEach(btn => {
+      btn.addEventListener('click', () => accept(btn, [candidates[btn.dataset.idx]]));
+    });
+
+    container.querySelectorAll('.ss-gfm-dismiss-btn').forEach(btn => {
+      const c = candidates[btn.dataset.idx];
+      const dismissing = c.status === 'pending';
+      btn.addEventListener('click', () => run(btn, dismissing ? 'Dismissing...' : 'Undismissing...', async () => {
+        const result = await RecommendationsAPI.setGalleryCandidateDismissed(rec.id, c.key, dismissing);
+        return afterChange(btn, result.status, 'Dismissed!');
+      }));
+    });
+
+    const acceptAllBtn = container.querySelector('#ss-gfm-accept-all-btn');
+    acceptAllBtn?.addEventListener('click', () => {
+      const toCreate = pending.filter(c => !c.local_performer_id).length;
+      if (!toCreate) {
+        accept(acceptAllBtn, pending);
+        return;
+      }
+      showConfirmModal(
+        `Add ${pending.length} performer${pending.length === 1 ? '' : 's'} to this gallery? ${toCreate} not in your library yet will be created.`,
+        () => accept(acceptAllBtn, pending),
+      );
+    });
+
+    const dismissBtn = container.querySelector('#ss-gfm-dismiss-gallery-btn');
+    dismissBtn?.addEventListener('click', () => run(dismissBtn, 'Dismissing...', async () => {
+      await RecommendationsAPI.dismiss(rec.id, 'User dismissed');
+      return afterChange(dismissBtn, 'dismissed', 'Dismissed!');
+    }));
+
+    const undismissBtn = container.querySelector('#ss-gfm-undismiss-gallery-btn');
+    undismissBtn?.addEventListener('click', () => run(undismissBtn, 'Undismissing...', async () => {
+      await RecommendationsAPI.undismissSceneFaceMatch(rec.id); // works for any recommendation id
+      showSuccessAndReturn(undismissBtn, 'Restored!', rec.id);
+      return true;
+    }));
+  }
+
   async function renderSceneFaceMatchDetail(container, rec) {
     const d = rec.details || {};
     const isPending = rec.status === 'pending';
@@ -6717,76 +6994,6 @@
       : (streamUrl ? `<source src="${escapeHtml(streamUrl)}" />` : '');
     const sceneTitle = scene?.title || d.scene_title || `Scene ${sceneId}`;
     const posterUrl = relativeUrl(scene?.paths?.screenshot);
-
-    // Same link-building convention the manual scene-identify result view
-    // uses (stash-sense.js's _matchLinksHtml/_stashboxPerformerUrl/
-    // _localPerformerUrl): catalogue sources link to their own profile/site,
-    // a local-index match always gets a "View local performer" link (plus a
-    // stashdb.org link too if it's *also* linked to a real StashDB id --
-    // two independently-verifiable signals), everything else gets a single
-    // "View on <endpoint>" stashbox link.
-    function sceneFaceMatchLinksHtml(c) {
-      const endpoint = c.endpoint || 'stashdb.org';
-      if (c.source) {
-        const href = c.profile_url || c.catalogue_url;
-        if (!href) {
-          // Known source but no URL for it at all -- e.g. baseline data
-          // from a legacy crawler (a "pornstar" source_endpoint, seen on
-          // real data, matches no crawler in this codebase's scrape/
-          // directory -- almost certainly inherited from the original
-          // private pre-fork pipeline, which is gone) that this pipeline
-          // has no catalogue_url/profile_url pattern for. Show where the
-          // match came from as plain text instead of nothing, rather than
-          // silently omitting any source indication at all.
-          return `<span class="ss-link-disabled">Source: ${escapeHtml(c.source)}</span>`;
-        }
-        // Same "View on <domain>" convention as the manual identify flow's
-        // _matchLinksHtml (stash-sense.js) -- a real external profile_url
-        // (e.g. onlyfans.com for seekfans matches) is labeled by its own
-        // hostname rather than the generic "View profile", falling back to
-        // the source name for a catalogue_url-only match or an unparseable URL.
-        let label = `View on ${c.source}`;
-        if (c.profile_url) {
-          try {
-            label = `View on ${new URL(c.profile_url).hostname.replace(/^www\./, '')}`;
-          } catch (e) {
-            label = 'View profile';
-          }
-        }
-        return `<a href="${escapeHtml(href)}" target="_blank" rel="noopener" class="ss-link">${escapeHtml(label)}</a>`;
-      }
-      if (!c.local_performer_id) {
-        if (!c.stashdb_id) return '';
-        // Only a real stash-box endpoint is a domain (stashdb.org, fansdb.cc, ...).
-        // A catalogue source's id whose performer record couldn't be resolved
-        // arrives here as e.g. endpoint "seekfans" -- building
-        // https://seekfans/performers/<id> from that gives a dead link.
-        if (!endpoint.includes('.')) {
-          return `<span class="ss-link-disabled">Source: ${escapeHtml(endpoint)}</span>`;
-        }
-        const stashboxUrl = `https://${endpoint}/performers/${c.stashdb_id}`;
-        return `<a href="${escapeHtml(stashboxUrl)}" target="_blank" rel="noopener" class="ss-link">View on ${escapeHtml(endpoint)}</a>`;
-      }
-      const localLink = `<a href="/performers/${encodeURIComponent(c.local_performer_id)}" target="_blank" rel="noopener" class="ss-link ss-link-local">View local performer</a>`;
-      const hasStashDbLink = c.stashdb_id && c.stashdb_id !== c.local_performer_id;
-      const links = [localLink];
-      if (hasStashDbLink) {
-        const stashDbUrl = `https://stashdb.org/performers/${c.stashdb_id}`;
-        links.unshift(`<a href="${escapeHtml(stashDbUrl)}" target="_blank" rel="noopener" class="ss-link">View on stashdb.org</a>`);
-      }
-      // A local performer with no real StashDB link can still carry a
-      // catalogue source's profile URL (e.g. added from javdatabase.com) --
-      // same "View on <domain>" treatment as a catalogue-only match, see
-      // stash-sense.js's _matchLinksHtml (same convention, kept in sync).
-      if (c.profile_url) {
-        let label = 'View on source';
-        try {
-          label = `View on ${new URL(c.profile_url).hostname.replace(/^www\./, '')}`;
-        } catch (e) { /* keep generic label */ }
-        links.unshift(`<a href="${escapeHtml(c.profile_url)}" target="_blank" rel="noopener" class="ss-link">${escapeHtml(label)}</a>`);
-      }
-      return links.join(' ');
-    }
 
     // forDismissedSection: renders the "show dismissed" panel's cards
     // instead of the normal pending list -- an Undismiss button (with the

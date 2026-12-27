@@ -2,6 +2,7 @@
 import pytest
 from unittest.mock import MagicMock, AsyncMock, patch
 from base_job import JobContext
+from analyzers.base import AnalysisResult
 from jobs.analysis_jobs import AnalysisJob, FULL_RUN_CURSOR
 
 
@@ -24,10 +25,7 @@ class TestAnalysisJob:
     async def test_runs_analyzer(self, ctx, mock_stash, mock_db):
         mock_analyzer = MagicMock()
         mock_analyzer._items_total = None  # base.py default: no known upfront total
-        mock_result = MagicMock()
-        mock_result.recommendations_created = 5
-        mock_result.recommendations_updated = 0
-        mock_result.items_processed = 10
+        mock_result = AnalysisResult(items_processed=10, recommendations_created=5)
         mock_analyzer.run = AsyncMock(return_value=mock_result)
 
         with patch('jobs.analysis_jobs.ANALYZERS') as mock_reg, \

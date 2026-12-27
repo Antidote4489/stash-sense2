@@ -20,6 +20,8 @@ class AnalysisResult:
     recommendations_created: int
     recommendations_updated: int = 0
     errors: list[str] = None
+    summary: Optional[str] = None  # replaces the generic job result line
+    interrupted: bool = False  # stopped early; a shutdown re-queues the job
 
     def __post_init__(self):
         if self.errors is None:

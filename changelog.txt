@@ -1,8 +1,19 @@
-## 2026-12-27
+## 2026-12-28
 
-### 0.50.4 (sidecar)
-- Fix: if Stash was unreachable when the sidecar started, stash-box endpoints stayed unconfigured until the next
-  restart, so adding a performer from Identify failed with "Unknown or unconfigured endpoint". It now retries.
+### 0.51.0 (sidecar)
+- Feature: new Gallery Face Recommendations task scans every gallery without performers in the background and
+  saves each result for review. It resumes after a stop or restart and skips galleries already scanned.
+- Improvement: the face index is now memory-mapped instead of loaded into RAM, so low-memory devices can
+  reclaim about 1.5GB when needed.
+- Feature: new `DETECTION_POOL_SIZE` environment variable (default 3); setting it to 1 saves about 680MB RAM on CPU.
+- Fix: long gallery scans failed partway through if the face models were unloaded as idle. The scan now keeps
+  them loaded, and reloads them if needed.
+
+### 0.42.0 (plugin)
+- Feature: new Gallery Face Recommendations list to review overnight gallery scans, plus a "Rescan All
+  Galleries" action. Now requires sidecar v0.51.0+.
+- Feature: performers missing from your library can be created and added to a gallery with one button.
+- Fix: identifying a large gallery on a slow device timed out after 5 minutes. The limit is now 1 hour.
 
 ## 2026-11-29
 

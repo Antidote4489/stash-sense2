@@ -13,7 +13,7 @@ import os
 import time
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
 
 import httpx
 import numpy as np
@@ -220,6 +220,11 @@ class GalleryPerformerResult(BaseModel):
     endpoint: Optional[str] = Field(None, description="StashBox endpoint domain")
     local_performer_id: Optional[str] = Field(None, description="Local Stash performer id, set only for local-index matches")
     disambiguation: Optional[str] = Field(None, description="The performer's disambiguation, shown after the name (see PerformerMatchResponse.disambiguation)")
+    universal_id: Optional[str] = None
+    source: Optional[str] = Field(None, description="Set only for catalogue (non-stash-box) matches")
+    catalogue_url: Optional[str] = None
+    profile_url: Optional[str] = None
+    original_name: Optional[str] = None
 
 
 class GalleryIdentifyRequest(BaseModel):
@@ -238,6 +243,7 @@ class GalleryIdentifyResponse(BaseModel):
     faces_detected: int
     performers: list[GalleryPerformerResult]
     errors: list[str] = []
+    incomplete: bool = Field(False, description="True if the scan was stopped or some images could not be fetched, so a retry may find more")
 
 
 class SceneIdentifyRequest(BaseModel):
@@ -606,6 +612,17 @@ async def identify_gallery(request: GalleryIdentifyRequest, _=Depends(require_db
     Identify all performers across a gallery.
     Processes each image, aggregates results per-performer, and stores fingerprints.
     """
+    return await identify_gallery_images(request)
+
+
+async def identify_gallery_images(
+    request: GalleryIdentifyRequest,
+    should_stop: Callable[[], bool] = lambda: False,
+    on_image: Callable[[int, int], None] = lambda done, total: None,
+) -> GalleryIdentifyResponse:
+    """The gallery scan itself, shared by the endpoint above and the
+    background job (analyzers/gallery_face_match.py). should_stop is checked
+    between images; on_image(done, total) reports progress."""
     t_start = time.time()
 
     base_url = _stash_url.rstrip("/")
@@ -641,10 +658,15 @@ async def identify_gallery(request: GalleryIdentifyRequest, _=Depends(require_db
     total_faces = 0
     images_processed = 0
     errors = []
+    incomplete = False
 
     headers = {"ApiKey": api_key} if api_key else {}
     async with httpx.AsyncClient(timeout=30.0) as client:
         for i, img in enumerate(images):
+            if should_stop():
+                incomplete = True
+                break
+            on_image(i, total_images)
             img_id = img["id"]
             img_url = img.get("paths", {}).get("image")
 
@@ -657,8 +679,13 @@ async def identify_gallery(request: GalleryIdentifyRequest, _=Depends(require_db
                 resp.raise_for_status()
                 image = load_image(resp.content)
 
+                # Per image, not just per request: keeps the idle timer from
+                # unloading the models mid-scan, and reloads them if they were.
+                await require_db_available()
                 async with _gpu_compute_lock():
-                    results = _recognizer.recognize_image(
+                    # Off the event loop, so the sidecar keeps responding during a long scan
+                    results = await asyncio.to_thread(
+                        _recognizer.recognize_image,
                         image,
                         top_k=request.top_k,
                         max_distance=request.max_distance,
@@ -702,12 +729,21 @@ async def identify_gallery(request: GalleryIdentifyRequest, _=Depends(require_db
                                 "endpoint": _extract_endpoint(best.universal_id),
                                 "local_performer_id": getattr(best, "local_performer_id", None),
                                 "disambiguation": get_disambiguation(best.universal_id),
+                                "universal_id": best.universal_id,
+                                "source": getattr(best, "source", None),
+                                "catalogue_url": getattr(best, "catalogue_url", None),
+                                "profile_url": getattr(best, "profile_url", None),
+                                "original_name": getattr(best, "original_name", None),
                             }
 
                 if (i + 1) % 10 == 0:
                     print(f"[identify_gallery] [{time.time()-t_start:.1f}s] Processed {i+1}/{total_images} images")
 
             except Exception as e:
+                # Stash or the face models being unavailable says nothing about
+                # the image; an unreadable image fails the same way every time.
+                if isinstance(e, (httpx.TransportError, HTTPException)):
+                    incomplete = True
                 errors.append(f"Image {img_id}: {str(e)[:100]}")
                 print(f"[identify_gallery] Error processing image {img_id}: {e}")
 
@@ -738,6 +774,11 @@ async def identify_gallery(request: GalleryIdentifyRequest, _=Depends(require_db
             endpoint=info.get("endpoint"),
             local_performer_id=info.get("local_performer_id"),
             disambiguation=info.get("disambiguation"),
+            universal_id=info.get("universal_id"),
+            source=info.get("source"),
+            catalogue_url=info.get("catalogue_url"),
+            profile_url=info.get("profile_url"),
+            original_name=info.get("original_name"),
         ))
 
     # Sort by image count desc, then best distance asc
@@ -755,6 +796,7 @@ async def identify_gallery(request: GalleryIdentifyRequest, _=Depends(require_db
         faces_detected=total_faces,
         performers=performers,
         errors=errors[:10],
+        incomplete=incomplete or images_processed == 0,
     )
 
 

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Optional, Iterator, Any
 
 
-SCHEMA_VERSION = 25
+SCHEMA_VERSION = 26
 
 # The recommendation type whose target_id is a scene PAIR "<a>:<b>" (a < b) -- see the
 # "Duplicate-scene dismissals" section of RecommendationsDB.
@@ -94,6 +94,18 @@ SCENE_FILE_SIGNATURE_SCHEMA = """
         file_id TEXT,
         duration_sec REAL,
         recorded_at TEXT DEFAULT (datetime('now'))
+    );
+"""
+
+
+# Galleries Gallery Face Recommendations has finished scanning (see
+# analyzers/gallery_face_match.py). A gallery scan is expensive and nothing
+# about it is cached, so a finished one is skipped until its image count changes.
+GALLERY_SCAN_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS gallery_scans (
+        gallery_id TEXT PRIMARY KEY,
+        image_count INTEGER NOT NULL,
+        scanned_at TEXT DEFAULT (datetime('now'))
     );
 """
 
@@ -478,6 +490,7 @@ class RecommendationsDB:
         conn.executescript(SCENE_SIGNAL_CACHE_SCHEMA)
         conn.executescript(SCENE_FILE_SIGNATURE_SCHEMA)
         conn.executescript(DELTA_SCOPE_SCHEMA)
+        conn.executescript(GALLERY_SCAN_SCHEMA)
 
     def _migrate_schema(self, conn: sqlite3.Connection, from_version: int):
         """Migrate schema from older version."""
@@ -976,6 +989,10 @@ class RecommendationsDB:
                 conn.execute("ALTER TABLE scene_fingerprint_matches ADD COLUMN linked_universal_ids_json TEXT")
             conn.execute("UPDATE schema_version SET version = 25")
 
+        if from_version < 26:
+            conn.executescript(GALLERY_SCAN_SCHEMA)
+            conn.execute("UPDATE schema_version SET version = 26")
+
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
         """Get a database connection with row factory."""
@@ -1065,6 +1082,15 @@ class RecommendationsDB:
             if row:
                 return self._row_to_recommendation(row)
         return None
+
+    def get_recommendation_for_target(self, type: str, target_type: str, target_id: str) -> Optional[Recommendation]:
+        """Get the one recommendation of a type for a target, whatever its status."""
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM recommendations WHERE type = ? AND target_type = ? AND target_id = ?",
+                (type, target_type, target_id),
+            ).fetchone()
+            return self._row_to_recommendation(row) if row else None
 
     def delete_recommendation(self, rec_id: int) -> bool:
         """Delete a recommendation by ID. Returns True if a row was deleted."""
@@ -3010,6 +3036,24 @@ class RecommendationsDB:
             "faces_backed_up": faces_backed_up,
             "marked_for_refresh": marked_for_refresh,
         }
+
+    # ==================== Gallery Scans ====================
+
+    def get_gallery_scans(self) -> dict[str, int]:
+        """Image count of every finished gallery scan, by gallery id."""
+        with self._connection() as conn:
+            return {r["gallery_id"]: r["image_count"] for r in conn.execute("SELECT * FROM gallery_scans")}
+
+    def mark_gallery_scanned(self, gallery_id: str, image_count: int) -> None:
+        with self._connection() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO gallery_scans (gallery_id, image_count) VALUES (?, ?)",
+                (gallery_id, image_count),
+            )
+
+    def clear_gallery_scans(self) -> None:
+        with self._connection() as conn:
+            conn.execute("DELETE FROM gallery_scans")
 
     # ==================== Image Fingerprints ====================
 

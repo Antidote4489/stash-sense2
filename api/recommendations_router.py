@@ -5,6 +5,7 @@ Endpoints for managing recommendations, running analysis, and configuration.
 """
 
 from copy import deepcopy
+from dataclasses import replace
 import json
 import logging
 from typing import Any, Optional
@@ -20,6 +21,7 @@ from stash_client_unified import StashClientUnified
 from analyzers import DuplicatePerformerAnalyzer, DuplicateSceneFilesAnalyzer, DuplicateScenesAnalyzer, UpstreamPerformerAnalyzer, UpstreamTagAnalyzer, UpstreamStudioAnalyzer, UpstreamSceneAnalyzer
 from analyzers.scene_fingerprint_match import SceneFingerprintMatchAnalyzer
 from analyzers.scene_face_match import SceneFaceMatchAnalyzer
+from analyzers.gallery_face_match import GalleryFaceMatchAnalyzer
 
 router = APIRouter(prefix="/recommendations", tags=["recommendations"])
 
@@ -1468,6 +1470,8 @@ async def get_recommendation(rec_id: int):
         if not rec.details.get("candidates"):
             raise HTTPException(status_code=404, detail="Recommendation not found")
         await _enrich_scene_face_match_candidates_with_local_links(stash, rec.details["candidates"])
+    elif rec.type == "gallery_face_match":
+        await _enrich_scene_face_match_candidates_with_local_links(stash, rec.details["candidates"])
 
     return RecommendationResponse(
         id=rec.id,
@@ -1550,6 +1554,7 @@ ANALYZERS = {
     "upstream_scene_changes": UpstreamSceneAnalyzer,
     "scene_fingerprint_match": SceneFingerprintMatchAnalyzer,
     "scene_face_match": SceneFaceMatchAnalyzer,
+    "gallery_face_match": GalleryFaceMatchAnalyzer,
 }
 
 FORCE_FULL_SCAN_USER_ANALYSIS_TYPES = {"scene_fingerprint_match", "upstream_scene_changes"}
@@ -4961,6 +4966,126 @@ async def bulk_dismiss_scene_face_match_performers(request: BulkDismissSceneFace
         request.universal_ids, reason=request.reason or "Custom bulk dismiss by performer",
     )
     return {"success": True, "dismissed_count": count}
+
+
+# ==================== Gallery Face Matches ====================
+
+
+class GalleryFaceMatchSelection(BaseModel):
+    key: str
+    # Same meaning as SceneFaceMatchSelection's
+    resolved_performer_id: Optional[str] = None
+    force_create: bool = False
+
+
+class AcceptGalleryFaceMatchesRequest(BaseModel):
+    recommendation_id: int
+    selections: list[GalleryFaceMatchSelection]
+    tag_images: bool = False
+
+
+class SetGalleryCandidateDismissedRequest(BaseModel):
+    recommendation_id: int
+    key: str
+    dismissed: bool
+
+
+def _get_pending_gallery_face_match(db: RecommendationsDB, rec_id: int) -> Recommendation:
+    rec = db.get_recommendation(rec_id)
+    if not rec or rec.type != "gallery_face_match":
+        raise HTTPException(status_code=404, detail="Recommendation not found")
+    if rec.status != "pending":
+        raise HTTPException(status_code=409, detail=f"This gallery was already {rec.status}")
+    return rec
+
+
+def _close_gallery_face_match_if_decided(db: RecommendationsDB, rec: Recommendation) -> str:
+    """Resolve the gallery once no candidate is left to decide on. Returns its status."""
+    if any(c["status"] == "pending" for c in rec.details["candidates"]):
+        return "pending"
+    if any(c["status"] == "accepted" for c in rec.details["candidates"]):
+        db.resolve_recommendation(rec.id, action="accepted")
+        return "resolved"
+    db.dismiss_recommendation(rec.id, reason="Every performer dismissed")
+    return "dismissed"
+
+
+@router.post("/actions/accept-gallery-face-matches")
+async def accept_gallery_face_matches(request: AcceptGalleryFaceMatchesRequest):
+    """Add identified performers to a gallery (and optionally to the images
+    they were found in), creating the ones not in the library yet. Any
+    ambiguous selection blocks the whole batch, see accept_scene_face_matches."""
+    stash = get_stash_client()
+    db = get_rec_db()
+    rec = _get_pending_gallery_face_match(db, request.recommendation_id)
+    candidates = {c["key"]: c for c in rec.details["candidates"] if c["status"] == "pending"}
+    selections = [s for s in request.selections if s.key in candidates]
+    if not selections:
+        raise HTTPException(status_code=422, detail="No valid pending selections to accept")
+
+    gallery = await stash.get_gallery_by_id(rec.target_id)
+    if not gallery:
+        raise HTTPException(status_code=404, detail="Gallery not found")
+
+    accepted: list[tuple[dict, str]] = []
+    ambiguous: list[dict] = []
+    for selection in selections:
+        candidate = candidates[selection.key]
+        try:
+            performer_id = await _resolve_scene_face_match_performer_id(
+                stash, replace(rec, details=candidate), selection,
+            )
+        except PerformerIdentityAmbiguous as exc:
+            ambiguous.append({
+                "key": selection.key,
+                "name": candidate["name"],
+                "candidates": exc.candidates,
+                "image_url": candidate.get("image_url"),
+                "profile_url": candidate.get("profile_url") or candidate.get("catalogue_url"),
+                "source": candidate.get("source"),
+            })
+            continue
+        if await stash.get_performer(performer_id) is None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"{candidate['name']} no longer exists in Stash (deleted or merged). "
+                       "Dismiss this match, or run Local Performer Sync and rescan the gallery.",
+            )
+        accepted.append((candidate, performer_id))
+
+    if ambiguous:
+        return {"success": False, "ambiguous": ambiguous}
+
+    await stash.add_performers_to_gallery(rec.target_id, list(dict.fromkeys(pid for _, pid in accepted)))
+    if request.tag_images:
+        # Images deleted since the scan would fail the whole update
+        existing_images = {str(img["id"]) for img in gallery["images"]}
+        for candidate, performer_id in accepted:
+            await stash.add_performers_to_images(
+                [i for i in candidate["image_ids"] if i in existing_images], [performer_id],
+            )
+
+    for candidate, _ in accepted:
+        candidate["status"] = "accepted"
+    db.update_recommendation_details(rec.id, rec.details)
+    return {"success": True, "status": _close_gallery_face_match_if_decided(db, rec)}
+
+
+@router.post("/actions/set-gallery-candidate-dismissed")
+async def set_gallery_candidate_dismissed(request: SetGalleryCandidateDismissedRequest):
+    """Dismiss (or restore) one performer of a gallery, leaving the others pending."""
+    db = get_rec_db()
+    rec = _get_pending_gallery_face_match(db, request.recommendation_id)
+    candidate = next((c for c in rec.details["candidates"] if c["key"] == request.key), None)
+    if not candidate or candidate["status"] == "accepted":
+        raise HTTPException(status_code=404, detail="Performer not found or already accepted")
+    candidate["status"] = "dismissed" if request.dismissed else "pending"
+    status = _close_gallery_face_match_if_decided(db, rec)
+    # Dismissing the last one dismisses the gallery as a whole; leaving that one
+    # pending in the details means un-dismissing the gallery has something to show.
+    if status != "dismissed":
+        db.update_recommendation_details(rec.id, rec.details)
+    return {"success": True, "status": status}
 
 
 _SCENE_BULK_ALLOWED_SIMPLE_FIELDS = {"code", "urls"}

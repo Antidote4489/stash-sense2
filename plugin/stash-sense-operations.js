@@ -200,8 +200,19 @@
 
     const grid = SS.createElement('div', { className: 'ss-quick-actions' });
 
-    for (const type of jobTypes) {
-      const pendingText = pendingQuickActions.get(type.type_id);
+    // Running a gallery scan continues where the last one stopped, so starting
+    // over is its own button, with its own pending key.
+    const actions = jobTypes.flatMap(t => t.type_id !== 'gallery_face_match' ? [t] : [t, {
+      ...t,
+      action_key: 'gallery_face_match:full',
+      display_name: 'Rescan All Galleries',
+      cursor: '__full__',
+      confirm: 'Rescan every gallery without performers from the beginning? This can take many hours.',
+    }]);
+
+    for (const type of actions) {
+      const actionKey = type.action_key || type.type_id;
+      const pendingText = pendingQuickActions.get(actionKey);
       const btn = SS.createElement('button', {
         className: 'ss-btn ss-btn-secondary ss-quick-action-btn',
         attrs: { 'data-type': type.type_id },
@@ -210,8 +221,9 @@
             const button = e.currentTarget;
             // Already submitting this type (set by an earlier click, possibly on a button this exact re-render
             // just replaced) -- never let a second click queue a second submit for the same job type.
-            if (pendingQuickActions.has(type.type_id)) return;
-            pendingQuickActions.set(type.type_id, 'Submitting...');
+            if (pendingQuickActions.has(actionKey)) return;
+            if (type.confirm && !window.confirm(type.confirm)) return;
+            pendingQuickActions.set(actionKey, 'Submitting...');
             button.disabled = true;
             button.textContent = 'Submitting...';
             try {
@@ -221,17 +233,17 @@
               // fingerprint_job.py's docstring -- so this generic "run it"
               // button needs no special-casing for either of them, only
               // for the pre-existing force-full-scan pair below.
-              const cursor = FORCE_FULL_SCAN_USER_JOB_TYPES.has(type.type_id) ? '__full__' : null;
+              const cursor = type.cursor || (FORCE_FULL_SCAN_USER_JOB_TYPES.has(type.type_id) ? '__full__' : null);
               await QueueAPI.submit(type.type_id, cursor);
-              pendingQuickActions.delete(type.type_id);
+              pendingQuickActions.delete(actionKey);
               await refreshContent(container);
               ensurePolling(container);
             } catch (err) {
               const text = (err.message.includes('409') || err.message.includes('already')) ? 'Already Running' : 'Error';
-              pendingQuickActions.set(type.type_id, text);
+              pendingQuickActions.set(actionKey, text);
               button.textContent = text;
               setTimeout(() => {
-                pendingQuickActions.delete(type.type_id);
+                pendingQuickActions.delete(actionKey);
                 button.textContent = type.display_name;
                 button.disabled = false;
               }, 2000);

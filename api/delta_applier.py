@@ -945,7 +945,10 @@ def apply_delta_db(
     for pid in touched_performers:
         _sync_face_count(conn, pid)
 
-    index.save(str(index_path))
+    # Replace, never overwrite: the running recognizer has this file mmapped.
+    tmp_path = index_path.with_name(index_path.name + ".tmp")
+    index.save(str(tmp_path))
+    os.replace(tmp_path, index_path)
 
     conn.commit()
     conn.close()
@@ -1019,7 +1022,10 @@ def _rollback(data_dir: Path, backup_dir: Path) -> None:
     for fname in BACKED_UP_FILES:
         src = backup_dir / fname
         if src.exists():
-            shutil.copy2(src, data_dir / fname)
+            # Via a temp file + rename, see the mmap note at index.save() above.
+            tmp_path = data_dir / (fname + ".tmp")
+            shutil.copy2(src, tmp_path)
+            os.replace(tmp_path, data_dir / fname)
 
 
 def _record_dirty_state(

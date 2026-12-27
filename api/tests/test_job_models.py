@@ -355,6 +355,7 @@ class TestJobRegistry:
             "database_update",
             "local_performer_sync",
             "scene_face_match",
+            "gallery_face_match",
         }
         assert set(JOB_REGISTRY.keys()) == expected
 

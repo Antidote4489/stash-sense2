@@ -306,6 +306,17 @@ _register(
 )
 
 _register(
+    "gallery_face_match",
+    "Gallery Face Recommendations",
+    "Scans galleries with no performers assigned and recommends the performers found. Continues where the last run stopped",
+    ResourceType.GPU,
+    JobPriority.LOW,
+    supports_incremental=True,
+    schedulable=True,
+    allowed_intervals=INTERVALS_INFREQUENT,
+)
+
+_register(
     "local_performer_sync",
     "Local Performer Sync",
     "Builds/updates the local performer index from this Stash instance's own performer cover images",

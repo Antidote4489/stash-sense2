@@ -535,6 +535,23 @@ class StashClientUnified:
         """
         await self._execute(query, {"id": gallery_id, "performer_ids": performer_ids}, priority=Priority.CRITICAL)
 
+    async def add_performers_to_gallery(self, gallery_id: str, performer_ids: list[str]) -> None:
+        """Add performers to a gallery, keeping any already assigned."""
+        await self._execute(
+            "mutation AddToGallery($input: BulkGalleryUpdateInput!) { bulkGalleryUpdate(input: $input) { id } }",
+            {"input": {"ids": [gallery_id], "performer_ids": {"ids": performer_ids, "mode": "ADD"}}},
+            priority=Priority.CRITICAL,
+        )
+
+    async def add_performers_to_images(self, image_ids: list[str], performer_ids: list[str]) -> None:
+        """Add performers to images, keeping any already assigned."""
+        for i in range(0, len(image_ids), 200):
+            await self._execute(
+                "mutation AddToImages($input: BulkImageUpdateInput!) { bulkImageUpdate(input: $input) { id } }",
+                {"input": {"ids": image_ids[i:i + 200], "performer_ids": {"ids": performer_ids, "mode": "ADD"}}},
+                priority=Priority.CRITICAL,
+            )
+
     async def get_scenes_for_endpoint(self, endpoint: str) -> list[dict]:
         """Query local Stash for all scenes linked to a specific stash-box endpoint."""
         query = """
@@ -1216,6 +1233,28 @@ class StashClientUnified:
 
         data = await self._execute(query, {"filter": filter_input, "scene_filter": scene_filter})
         return data["findScenes"]["scenes"], data["findScenes"]["count"]
+
+    async def get_galleries_without_performers(self, limit: int = 100, offset: int = 0) -> tuple[list[dict], int]:
+        """Get galleries with zero performers assigned. Returns (galleries, total_count)."""
+        query = """
+        query GalleriesWithoutPerformers($filter: FindFilterType, $gallery_filter: GalleryFilterType) {
+          findGalleries(filter: $filter, gallery_filter: $gallery_filter) {
+            count
+            galleries {
+              id
+              title
+              image_count
+              files { path }
+              folder { path }
+            }
+          }
+        }
+        """
+        data = await self._execute(query, {
+            "filter": {"per_page": limit, "page": (offset // limit) + 1, "sort": "id", "direction": "ASC"},
+            "gallery_filter": {"performer_count": {"value": 0, "modifier": "EQUALS"}},
+        })
+        return data["findGalleries"]["galleries"], data["findGalleries"]["count"]
 
     async def get_scene_stream_url(self, scene_id: str) -> Optional[str]:
         """Get the stream URL for a scene."""

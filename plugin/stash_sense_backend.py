@@ -121,6 +121,7 @@ def main():
             "image_url": args.get("image_url") or None,
             "catalogue_url": args.get("catalogue_url") or None,
             "profile_url": args.get("profile_url") or None,
+            "original_name": args.get("original_name") or None,
         }, timeout=30)
     elif mode == "link_performer_stashbox":
         result = sidecar_post(sidecar_url, "/stash/link-performer", {
@@ -630,7 +631,9 @@ def identify_gallery(sidecar_url, gallery_id):
         response = requests.post(
             f"{sidecar_url}/identify/gallery",
             json=payload,
-            timeout=300,
+            # One blocking request for the whole gallery, every image scanned in
+            # sequence. Longer scans belong in the gallery_face_match queue job.
+            timeout=3600,
         )
 
         if response.ok:
@@ -1337,6 +1340,29 @@ def handle_recommendations(mode, args, sidecar_url):
             sidecar_url,
             "/recommendations/actions/undismiss-scene-face-match",
             {"rec_id": args.get("rec_id")},
+        )
+
+    elif mode == "rec_accept_gallery_face_matches":
+        return sidecar_post(
+            sidecar_url,
+            "/recommendations/actions/accept-gallery-face-matches",
+            {
+                "recommendation_id": args.get("recommendation_id"),
+                "selections": args.get("selections", []),
+                "tag_images": bool(args.get("tag_images", False)),
+            },
+            timeout=300,  # may create performers and tag hundreds of images
+        )
+
+    elif mode == "rec_set_gallery_candidate_dismissed":
+        return sidecar_post(
+            sidecar_url,
+            "/recommendations/actions/set-gallery-candidate-dismissed",
+            {
+                "recommendation_id": args.get("recommendation_id"),
+                "key": args.get("key"),
+                "dismissed": bool(args.get("dismissed", True)),
+            },
         )
 
     elif mode == "rec_scene_face_match_performer_counts":
