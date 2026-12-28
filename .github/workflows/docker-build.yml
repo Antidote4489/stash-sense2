@@ -24,23 +24,8 @@ jobs:
             runner: ubuntu-latest
             platforms: linux/amd64
             free_disk: true
-          - dockerfile: Dockerfile.rocm
-            image: stash-sense2-rocm
-            runner: ubuntu-latest
-            platforms: linux/amd64
-            free_disk: true
-          - dockerfile: Dockerfile.cuda
-            image: stash-sense2-cuda
-            runner: ubuntu-latest
-            platforms: linux/amd64
-            free_disk: true
-          # The CPU Dockerfile built for ARM64, on GitHub's native ARM runner (no QEMU emulation, so it builds
-          # about as fast as the amd64 images). Published as its own image, like the GPU variants.
-          - dockerfile: Dockerfile
-            image: stash-sense2-arm64
-            runner: ubuntu-24.04-arm
-            platforms: linux/arm64
-            free_disk: false
+          # Only the CPU image is published here. The ROCm, CUDA and ARM64 variants can
+          # still be built from their Dockerfiles; see this file's history to re-enable them.
 
     steps:
       # ROCm's own packages need ~15GB, twice over (once per build stage in
@@ -152,12 +137,8 @@ jobs:
 
 # After a release, the prune job keeps only the newest 5 releases of each image on GHCR (prune-images.yml).
 #
-# Publishes 4 image variants (CPU default, AMD ROCm, NVIDIA CUDA, and the CPU
-# build for ARM64 -- see each Dockerfile.* for hardware-specific build notes) to GHCR under this
-# repo's own namespace, e.g. ghcr.io/anontester/stash-sense2. The CUDA
-# variant is built here (compile-checked) but not runtime-tested anywhere
-# in this project's own CI/CD -- see README's GPU acceleration section for
-# that caveat. Triggered on version tags (`git tag v0.14.5 && git push
+# Publishes the CPU image to GHCR under this repo's own namespace.
+# Triggered on version tags (`git tag v0.14.5 && git push
 # --tags`), not on every push to main -- this is the deliberate "cut a
 # release" point, matching CLAUDE.md's version-bump convention, not a
 # build-on-every-commit pipeline.
