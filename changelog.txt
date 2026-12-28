@@ -1,3 +1,9 @@
+## 2026-12-29
+
+### 0.54.1 (sidecar)
+- Fix: gallery scans log their start and progress again, and when the background task starts identifying the found faces.
+- Improvement: successful status polling (health, gallery scans, recommendation counts) is only logged at debug level.
+
 ## 2026-12-28
 
 ### 0.54.0 (sidecar)

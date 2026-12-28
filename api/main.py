@@ -523,7 +523,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Stash Sense API",
     description="Face recognition and recommendations engine for Stash",
-    version="0.54.0",
+    version="0.54.1",
     lifespan=lifespan,
 )
 
@@ -538,8 +538,20 @@ app.add_middleware(
 
 _access_log = logging.getLogger("access")
 
-# Paths polled on a short interval — log at DEBUG only, not INFO-level noise
-_NOISY_PATHS = frozenset({"/health", "/recommendations/counts"})
+# Paths polled on a short interval — logged at DEBUG only (by the middleware below), not INFO-level noise
+_NOISY_PATHS = ("/health", "/recommendations/counts", "/identify/gallery/")
+
+
+def _hide_polling(record: logging.LogRecord) -> bool:
+    """Drops uvicorn's own INFO line for successful polling requests; failed ones stay."""
+    try:
+        _client, method, path, _http_version, status = record.args
+        return not (method == "GET" and status < 400 and path.startswith(_NOISY_PATHS))
+    except (TypeError, ValueError):
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_hide_polling)
 
 
 class _AccessLogMiddleware(BaseHTTPMiddleware):

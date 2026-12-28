@@ -883,6 +883,8 @@ async def _detect_gallery_faces(
 
     images = gallery_data.get("images", [])
     found = _GalleryFaces(total_images=len(images))
+    print(f"[identify_gallery] === START gallery_id={request.gallery_id}, {len(images)} images ===")
+    t_start = next_log = time.monotonic()
 
     def detect(gen, data):
         """One image, in a worker thread. An error is returned, so it doesn't fail the other images."""
@@ -925,6 +927,10 @@ async def _detect_gallery_faces(
                     found.incomplete = True
                     break
                 on_image(i * GALLERY_CHUNK_SIZE, len(images))
+                if i and time.monotonic() >= next_log:
+                    next_log = time.monotonic() + 10
+                    print(f"[identify_gallery] [{time.monotonic() - t_start:.1f}s] gallery_id={request.gallery_id}: "
+                          f"searched {i * GALLERY_CHUNK_SIZE}/{len(images)} images for faces")
                 downloads = await upcoming
                 upcoming = fetch_chunk(i + 1)
                 try:

@@ -108,6 +108,8 @@ class GalleryFaceMatchAnalyzer(BaseAnalyzer):
                     self.update_progress(started, created)
 
                 memory_guard.unload_if_unused("face_models")
+                print(f"[gallery_face_match] Identifying the faces of {len(round_)} gallery(s), "
+                      f"{started}/{len(todo)} searched so far")
                 if self._job_label_callback:
                     self._job_label_callback(f"Searching the performer database for {len(round_):,} gallery(s)")
                 for gallery, search, task in round_:
