@@ -61,6 +61,7 @@ class QueueStatusResponse(BaseModel):
         False,
         description="A running face recognition job is paused until more system memory is free",
     )
+    memory_status: Optional[str] = Field(None, description="Available and needed memory while face recognition is paused")
 
 class UpdateScheduleRequest(BaseModel):
     enabled: bool
@@ -89,6 +90,7 @@ async def get_queue_status():
         JOB_REGISTRY[job["type"]].resource == ResourceType.GPU
         for job in status["running_jobs"] if job["type"] in JOB_REGISTRY
     )
+    status["memory_status"] = memory_guard.waiting_reason()
     return status
 
 @router.get("/types", response_model=JobTypesResponse)

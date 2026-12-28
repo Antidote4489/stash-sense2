@@ -50,6 +50,7 @@
   let pollInterval = null;
   let jobTypes = null;
   let waitingForMemory = false;  // from the latest queue status; older sidecars don't send it
+  let memoryStatus = null;  // available and needed memory while waiting, as text
   let historyExpanded = true;
   let historyPage = 0;  // 0-based page of the History list; survives the 3 s re-render
   const HISTORY_PAGE_SIZE = 10;
@@ -147,6 +148,7 @@
 
   function renderContent(container, status, jobs) {
     waitingForMemory = !!status.waiting_for_memory;
+    memoryStatus = status.memory_status;
     recordProgressSamples(jobs);
 
     container.innerHTML = '';
@@ -374,7 +376,7 @@
     if (isWaiting) {
       card.appendChild(SS.createElement('div', {
         className: 'ss-job-result',
-        textContent: 'The system is almost out of memory. This task is paused and continues by itself once more is free.',
+        textContent: `Paused to keep the system from running out of memory${memoryStatus ? `: ${memoryStatus}` : ''}. This task continues by itself once more is free.`,
       }));
     }
 

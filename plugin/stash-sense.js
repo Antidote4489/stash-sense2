@@ -2810,7 +2810,7 @@
             : waitingFor ? `Waiting for ${waitingFor} to finish...`
             : total ? `Scanning image ${done + 1} of ${total} (${pct}%)${eta}` : 'Preparing the scan...',
           lowMemory
-            ? 'The system is almost out of memory. The scan continues by itself once more is free. You can close this window or leave the page.'
+            ? `Paused to keep the system from running out of memory${status.memory_status ? `: ${status.memory_status}` : ''}. The scan continues by itself once more is free. You can close this window or leave the page.`
             : 'You can close this window or leave the page. The scan keeps running; open it again with the same button.',
         );
 

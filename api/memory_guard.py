@@ -24,12 +24,16 @@ MIN_FREE_PERCENT = float(os.environ.get("MIN_FREE_MEMORY_PERCENT", "5"))
 # Resume only if this much more would still be free after loading the models again.
 RESUME_MARGIN_PERCENT = 2.0
 CHECK_INTERVAL = 2.0
+LOG_INTERVAL = 300.0  # how often to log what a pause is still waiting for
 
+GIB = 1024 ** 3
 _CGROUP = Path("/sys/fs/cgroup")
 
 _paused = False
 _in_use = 0  # units currently using the shared models
-_peak_own_bytes = 0  # this process's own memory with the models loaded, during a pause
+_own_before_unload: Optional[int] = None  # this process's own memory with the models loaded but idle, during a pause
+_waiting_reason: Optional[str] = None
+_next_log = 0.0
 
 
 def _read_kb(path: str, key: str) -> int:
@@ -40,8 +44,8 @@ def _read_kb(path: str, key: str) -> int:
     return int(match.group(1)) * 1024
 
 
-def _available() -> Optional[tuple[int, int]]:
-    """(available, total) bytes of the system or this container's memory limit,
+def _available() -> Optional[tuple[int, int, str]]:
+    """(available, total, which) bytes of the system or this container's memory limit,
     whichever is closer to running out. None if it can't be read."""
     try:
         total = _read_kb("/proc/meminfo", "MemTotal")
@@ -55,10 +59,10 @@ def _available() -> Optional[tuple[int, int]]:
         # File cache counts as used here, but the kernel drops it when memory runs short
         free = limit - used + int(stat["inactive_file"]) + int(stat["active_file"])
         if free / limit < available / total:
-            return free, limit
+            return free, limit, "container limit"
     except (OSError, ValueError, KeyError, ZeroDivisionError):
         pass
-    return available, total
+    return available, total, "system"
 
 
 def _own_bytes() -> int:
@@ -80,40 +84,63 @@ def is_paused() -> bool:
     return _paused
 
 
+def waiting_reason() -> Optional[str]:
+    """How much memory is available and how much is needed to continue; None if not paused."""
+    return _waiting_reason if _paused else None
+
+
 def check() -> None:
     """Update the paused state, and unload the models if paused and not in use.
     Runs on the event loop, like every in_use() block, so the two can't race."""
-    global _paused, _peak_own_bytes
+    global _paused, _own_before_unload, _waiting_reason, _next_log
     memory = _available() if MIN_FREE_PERCENT > 0 else None
     if memory is None:
         _paused = False
         return
-    available, total = memory
-    percent = 100 * available / total
+    available, total, source = memory
+    amount = f"{available / GIB:.1f} of {total / GIB:.1f} GiB ({source}) is available"
 
     if not _paused:
-        if percent >= MIN_FREE_PERCENT:
+        if 100 * available / total >= MIN_FREE_PERCENT:
             return
         _paused = True
-        _peak_own_bytes = 0
-        logger.warning("Only %.1f%% of memory is free: pausing face recognition", percent)
+        _own_before_unload = None
+        _next_log = 0.0
+        logger.warning(
+            "Pausing face recognition: only %s, the limit is %g%% (MIN_FREE_MEMORY_PERCENT)", amount, MIN_FREE_PERCENT,
+        )
 
-    own = _own_bytes()
-    _peak_own_bytes = max(_peak_own_bytes, own)
-    # What was freed by unloading is needed again on resume; without subtracting
+    # What was freed by unloading is needed again on resume; without counting
     # it, resuming would run straight back into the limit.
-    after_reload = 100 * (available - (_peak_own_bytes - own)) / total
-    if after_reload >= MIN_FREE_PERCENT + RESUME_MARGIN_PERCENT:
+    reload_bytes = max(0, _own_before_unload - _own_bytes()) if _own_before_unload is not None else 0
+    needed = total * (MIN_FREE_PERCENT + RESUME_MARGIN_PERCENT) / 100 + reload_bytes
+    if available >= needed:
         _paused = False
-        logger.warning("%.1f%% of memory is free: resuming face recognition", percent)
+        logger.warning("%s: resuming face recognition", amount)
         return
+    _waiting_reason = (
+        f"{amount}, {needed / GIB:.1f} GiB is needed to continue"
+        + (f" (including {reload_bytes / GIB:.1f} GiB to load the models again)" if reload_bytes else "")
+    )
 
     if not _in_use:
         from resource_manager import get_resource_manager
         mgr = get_resource_manager()
-        if mgr.is_loaded("face_recognition"):
-            mgr.unload("face_recognition")
+        loaded = mgr.is_loaded("face_recognition")
+        if loaded or _own_before_unload is None:
+            # Only now, with no unit running: its video frames are not part of what
+            # must fit again. Also covers the models local_performer_sync drops itself.
             _release_freed_memory()
+            _own_before_unload = _own_bytes()
+            if loaded:
+                mgr.unload("face_recognition")
+                _release_freed_memory()
+            _next_log = 0.0
+            return  # the next check knows what that freed
+
+    if time.monotonic() >= _next_log:
+        _next_log = time.monotonic() + LOG_INTERVAL
+        logger.warning("Face recognition is paused: %s", _waiting_reason)
 
 
 async def monitor() -> None:

@@ -451,7 +451,8 @@ def _refuse_if_low_memory():
     if memory_guard.is_paused():
         raise HTTPException(
             status_code=503,
-            detail="The system is almost out of memory. Try again once more memory is free.",
+            detail="Face recognition is paused to keep the system from running out of memory"
+            f" ({memory_guard.waiting_reason() or 'checking'}). Try again once more memory is free.",
         )
 
 
@@ -682,6 +683,7 @@ def _gallery_scan_blocker(scan: _GalleryScan) -> Optional[str]:
 class GalleryScanStatus(BaseModel):
     running: bool = Field(description="Scanning, or waiting to")
     waiting_for: Optional[str] = Field(None, description="What must finish before this scan begins")
+    memory_status: Optional[str] = Field(None, description="Available and needed memory while waiting for free memory")
     manual: bool = False
     done: int = 0
     total: int = 0
@@ -700,7 +702,8 @@ async def get_gallery_scan_status(gallery_id: str):
         if scan.done and scan.started:
             eta = (time.time() - scan.started) / scan.done * (scan.total - scan.done)
         return GalleryScanStatus(
-            running=True, waiting_for="free memory" if memory_guard.is_paused() else scan.waiting_for, manual=scan.manual, done=scan.done, total=scan.total, eta_seconds=eta,
+            running=True, waiting_for="free memory" if memory_guard.is_paused() else scan.waiting_for,
+            memory_status=memory_guard.waiting_reason(), manual=scan.manual, done=scan.done, total=scan.total, eta_seconds=eta,
         )
     result, finished_at = get_rec_db().get_gallery_result(gallery_id)
     return GalleryScanStatus(

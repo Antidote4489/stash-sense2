@@ -16,6 +16,7 @@ def system(monkeypatch):
     class System:
         free = 50.0
         loaded = True
+        frames = 0  # GB used by the unit being processed
 
         def is_loaded(self, name):
             return self.loaded
@@ -27,9 +28,10 @@ def system(monkeypatch):
     system = System()
     monkeypatch.setattr(guard, "_paused", False)
     monkeypatch.setattr(guard, "_in_use", 0)
+    monkeypatch.setattr(guard, "_waiting_reason", None)
     monkeypatch.setattr(guard, "MIN_FREE_PERCENT", 5.0)
-    monkeypatch.setattr(guard, "_available", lambda: (int(system.free * GB), 100 * GB))
-    monkeypatch.setattr(guard, "_own_bytes", lambda: (4 if system.loaded else 1) * GB)
+    monkeypatch.setattr(guard, "_available", lambda: (int(system.free * GB), 100 * GB, "system"))
+    monkeypatch.setattr(guard, "_own_bytes", lambda: (system.frames + (4 if system.loaded else 1)) * GB)
     monkeypatch.setattr(resource_manager, "get_resource_manager", lambda: system)
     return system
 
@@ -65,6 +67,36 @@ def test_models_stay_until_the_current_unit_is_done(system):
     assert not system.loaded
 
 
+def test_memory_of_the_finished_unit_is_not_needed_to_resume(system):
+    system.free, system.frames = 1.0, 6
+    with guard.in_use():
+        guard.check()
+    system.free, system.frames = 6.9, 0
+    guard.check()
+    assert not system.loaded and guard.is_paused()
+    guard.check()  # 9.9% free, 10% needed
+    assert guard.is_paused()
+    system.free = 10.0
+    guard.check()
+    assert not guard.is_paused()
+
+
+def test_says_how_much_memory_it_waits_for(system, caplog):
+    assert guard.waiting_reason() is None
+    system.free = 4.5
+    guard.check()
+    assert "4.5 of 100.0 GiB" in caplog.text and "system" in caplog.text
+    guard.check()
+    assert "7.5 of 100.0 GiB" in guard.waiting_reason() and "10.0 GiB" in guard.waiting_reason()
+    assert guard.waiting_reason() in caplog.text
+    caplog.clear()
+    guard.check()
+    assert not caplog.text  # not every 2 seconds
+    system.free = 50.0
+    guard.check()
+    assert guard.waiting_reason() is None and "resuming" in caplog.text
+
+
 def test_zero_turns_it_off(system, monkeypatch):
     monkeypatch.setattr(guard, "MIN_FREE_PERCENT", 0)
     system.free = 0.1
@@ -75,13 +107,13 @@ def test_zero_turns_it_off(system, monkeypatch):
 def test_container_limit_counts_file_cache_as_free(tmp_path, monkeypatch):
     monkeypatch.setattr(guard, "_CGROUP", tmp_path)
     monkeypatch.setattr(guard, "_read_kb", lambda path, key: {"MemTotal": 100 * GB, "MemAvailable": 50 * GB}[key])
-    assert guard._available() == (50 * GB, 100 * GB)  # not in a container
+    assert guard._available() == (50 * GB, 100 * GB, "system")  # not in a container
     (tmp_path / "memory.max").write_text("max\n")
-    assert guard._available() == (50 * GB, 100 * GB)
+    assert guard._available() == (50 * GB, 100 * GB, "system")
     (tmp_path / "memory.max").write_text(f"{4 * GB}\n")
     (tmp_path / "memory.current").write_text(f"{3 * GB}\n")
     (tmp_path / "memory.stat").write_text(f"anon {2 * GB}\ninactive_file {GB // 2}\nactive_file {GB // 4}\n")
-    assert guard._available() == (GB + GB // 2 + GB // 4, 4 * GB)
+    assert guard._available() == (GB + GB // 2 + GB // 4, 4 * GB, "container limit")
 
 
 async def _until(condition):

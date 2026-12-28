@@ -94,7 +94,9 @@ class TestQueueRouter:
         job_id = client.post("/queue", json={"type": job_type}).json()["job_id"]
         assert client.get("/queue/status").json()["waiting_for_memory"] is False  # only queued
         db.start_job(job_id)
-        assert client.get("/queue/status").json()["waiting_for_memory"] is expected
+        monkeypatch.setattr("memory_guard.waiting_reason", lambda: "1 of 6 GiB")
+        status = client.get("/queue/status").json()
+        assert status["waiting_for_memory"] is expected and status["memory_status"] == "1 of 6 GiB"
 
     def test_cancel_job(self, client):
         resp = client.post("/queue", json={"type": "duplicate_performer", "triggered_by": "user"})

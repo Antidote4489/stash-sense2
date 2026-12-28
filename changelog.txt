@@ -1,5 +1,13 @@
 ## 2026-12-28
 
+### 0.53.1 (sidecar)
+- Fix: face recognition could stay paused for low memory although enough was free, because memory used by the
+  scenes being processed counted as needed to load the models again.
+- Improvement: the log states available and needed memory when pausing, every 5 minutes while paused, and on resume.
+
+### 0.45.1 (plugin)
+- Improvement: tasks and gallery scans waiting for memory show how much is available and how much is needed.
+
 ### 0.45.0 (plugin)
 - Feature: a button in Stash's top bar opens the Stash Sense 2 page.
 
