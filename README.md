@@ -24,7 +24,7 @@ Stash Sense 2 is a sidecar service and Stash plugin that brings ML-powered analy
 
 Pre-built images for all 4 variants are published to GHCR on every tagged release — no local build needed, just `docker compose up -d` (see below). Building locally is still fully supported and is what `docker compose build` does, if you'd rather not pull a pre-built image or are testing an unreleased change.
 
-Install the plugin from the [stash-plugin-repo](https://github.com/AnonTester/stash-plugin-repo) index (step 3 below) either way.
+Install the plugin from this repository's own plugin source (step 3 below) either way.
 
 ### Prerequisites
 
@@ -101,11 +101,13 @@ In Stash, go to **Settings > Plugins > Available Plugins**, click **Add Source**
 | Field | Value |
 |-------|-------|
 | Name | Stash Sense 2 |
-| Source URL | `https://raw.githubusercontent.com/AnonTester/stash-plugin-repo/main/index.yml` |
+| Source URL | `https://raw.githubusercontent.com/Antidote4489/stash-sense2/plugin-index/index.yml` |
 
-The **Stash Sense 2** plugin will now show up in the Available Plugins list alongside any other plugins from that index — install it, then configure the sidecar URL (`http://your-host:6960`) in its settings.
+The **Stash Sense 2** plugin will now show up in the Available Plugins list — install it, then configure the sidecar URL (`http://your-host:6960`) in its settings.
 
-To update later: **Settings > Plugins > Installed Plugins**, click **Check for Updates** (or reload the plugin source) — new plugin releases show up there the same way, whenever a new version lands in the [stash-plugin-repo index](https://github.com/AnonTester/stash-plugin-repo).
+To update later: **Settings > Plugins > Installed Plugins**, click **Check for Updates** (or reload the plugin source) — new plugin releases show up there the same way.
+
+Already installed it by hand or from another source? Remove that copy first (uninstall it, or delete the `stash-sense2` folder in Stash's plugins directory), otherwise updates keep coming from the old source.
 
 ### 4. Download database and models
 

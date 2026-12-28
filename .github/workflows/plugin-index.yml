@@ -1,0 +1,37 @@
+name: Publish plugin
+
+# Serves plugin/ as a Stash plugin source from the plugin-index branch.
+# Publishes once per plugin version, see scripts/build-plugin-index.sh.
+on:
+  push:
+    branches: [main]
+    paths: ["plugin/**", "scripts/build-plugin-index.sh", ".github/workflows/plugin-index.yml"]
+  workflow_dispatch:
+
+concurrency: plugin-index
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - run: ./scripts/check-version.sh
+      - name: Build and push
+        run: |
+          if git fetch origin plugin-index; then
+            git worktree add -B plugin-index ../index FETCH_HEAD
+          else
+            git worktree add --detach ../index
+            git -C ../index checkout --orphan plugin-index
+            git -C ../index rm -rfq .
+          fi
+          ./scripts/build-plugin-index.sh ../index
+          cd ../index
+          git add -A
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -qm "Publish plugin"
+          git push origin HEAD:plugin-index
