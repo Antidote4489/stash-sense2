@@ -1,0 +1,9 @@
+- id: stash-sense2
+  name: Stash Sense 2
+  version: "0.44.0"
+  date: "2026-12-28 00:47:28"
+  path: stash-sense2-0.44.0.zip
+  sha256: b798aeded28b7669feabc51d9aa48a95c0da0e0885e04b4db9e70ecb458c0196
+  requires: []
+  metadata:
+    description: ML-powered performer identification and library curation for Stash
