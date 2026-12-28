@@ -19,7 +19,7 @@ def system(monkeypatch):
         frames = 0  # GB used by the unit being processed
 
         def is_loaded(self, name):
-            return self.loaded
+            return self.loaded and name == "face_models"
 
         def unload(self, name):
             self.loaded = False
@@ -29,6 +29,7 @@ def system(monkeypatch):
     monkeypatch.setattr(guard, "_paused", False)
     monkeypatch.setattr(guard, "_in_use", 0)
     monkeypatch.setattr(guard, "_waiting_reason", None)
+    monkeypatch.setattr(guard, "_blocked_load", 0)
     monkeypatch.setattr(guard, "MIN_FREE_PERCENT", 5.0)
     monkeypatch.setattr(guard, "_available", lambda: (int(system.free * GB), 100 * GB, "system"))
     monkeypatch.setattr(guard, "_own_bytes", lambda: (system.frames + (4 if system.loaded else 1)) * GB)
@@ -114,6 +115,77 @@ def test_container_limit_counts_file_cache_as_free(tmp_path, monkeypatch):
     (tmp_path / "memory.current").write_text(f"{3 * GB}\n")
     (tmp_path / "memory.stat").write_text(f"anon {2 * GB}\ninactive_file {GB // 2}\nactive_file {GB // 4}\n")
     assert guard._available() == (GB + GB // 2 + GB // 4, 4 * GB, "container limit")
+
+
+def test_performer_index_does_not_count_as_available(monkeypatch):
+    monkeypatch.setattr(guard, "_CGROUP", guard.Path("/nonexistent"))
+    monkeypatch.setattr(guard, "_read_kb", lambda path, key: {"MemTotal": 6 * GB, "MemAvailable": 2 * GB}[key])
+    monkeypatch.setattr(guard, "_index_bytes", GB)
+    assert guard._available()[0] == GB
+    monkeypatch.setattr(guard, "_index_bytes", 3 * GB)
+    assert guard._available()[0] == 0
+
+
+def test_a_load_that_does_not_fit_waits_for_room(system):
+    system.loaded, system.free = False, 14.9
+    with pytest.raises(guard.NotEnoughMemory, match="database needs 10.0 GiB"):
+        guard.check_room(10 * GB, "database")
+    assert guard.is_paused()
+    system.free = 16.9  # 10 to load, 5 to keep free, 2 margin
+    guard.check()
+    guard.check()
+    assert guard.is_paused() and "17.0 GiB" in guard.waiting_reason()
+    system.free = 17.0
+    guard.check()
+    assert not guard.is_paused()
+    guard.check_room(10 * GB, "database")
+    system.free = 5.0
+    guard.check()
+    assert not guard.is_paused()  # nothing left over from the refused load
+
+
+def test_background_work_waits_again_when_a_load_does_not_fit(monkeypatch):
+    pytest.importorskip("usearch")
+    pytest.importorskip("cv2")
+    from fastapi import HTTPException
+    import identification_router as router
+
+    monkeypatch.setattr(guard, "_paused", False)
+    calls = []
+
+    async def load():
+        calls.append(1)
+        if len(calls) == 1:
+            guard._paused = True
+            asyncio.get_running_loop().call_later(0.05, setattr, guard, "_paused", False)
+            raise HTTPException(503)
+
+    assert asyncio.run(router.load_when_memory_allows(load)) and len(calls) == 2
+
+    async def broken():
+        raise HTTPException(503)
+
+    with pytest.raises(HTTPException):
+        asyncio.run(router.load_when_memory_allows(broken))
+
+
+def test_loading_the_database_is_refused_before_anything_is_read(system, monkeypatch, tmp_path):
+    pytest.importorskip("usearch")
+    pytest.importorskip("cv2")
+    import main
+    from config import DatabaseConfig
+
+    config = DatabaseConfig(data_dir=tmp_path)
+    config.embedding_index_path.write_bytes(b"x" * 1000)
+    config.faces_json_path.write_bytes(b"x" * 100)
+    recognizer = MagicMock()
+    monkeypatch.setattr(main, "FaceRecognizer", recognizer)
+    seen = []
+    monkeypatch.setattr(guard, "check_room", lambda needed, what: seen.append(needed) or 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        main._load_face_recognition(tmp_path)
+    assert seen == [1400]
+    recognizer.assert_not_called()
 
 
 async def _until(condition):

@@ -3,12 +3,13 @@
 Matches detected faces against the pre-built performer database.
 """
 import json
+import logging
 import os
 import queue
 import threading
 from pathlib import Path
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Callable, Optional
 import numpy as np
 
 from usearch.index import Index
@@ -23,13 +24,11 @@ from database_reader import PerformerDatabaseReader
 from stashbox_utils import classify_universal_id
 from stashbox_connection_manager import get_connection_manager
 
-# Extra FaceEmbeddingGenerator instances (beyond the main self.generator)
-# kept warm for the whole sidecar's uptime so identification_router.py can
-# spread one scene's per-frame detect_faces() calls across several ONNX
-# sessions instead of one. Deliberately modest -- unlike a bounded batch
-# job, this is a permanent VRAM/session cost for as long as the sidecar
-# runs; raise only after checking real headroom (e.g. `rocm-smi --showmemuse`).
-# Override with the DETECTION_POOL_SIZE env var; 1 saves ~680MB RAM on CPU.
+logger = logging.getLogger(__name__)
+
+# How many images/frames FaceDetector works on at once. On CPU they all share one
+# copy of the models; on GPU each one is a separate copy (a permanent VRAM cost while
+# loaded -- raise only after checking real headroom, e.g. `rocm-smi --showmemuse`).
 DETECTION_POOL_SIZE = max(1, int(os.environ.get("DETECTION_POOL_SIZE", "3")))
 
 # SCRFD's detection head uses feature-pyramid strides up to 32 -- det_size
@@ -108,34 +107,164 @@ class RecognitionResult:
     embedding: Optional["FaceEmbedding"] = None  # Stored for clustering (avoids recomputation)
 
 
-class FaceRecognizer:
+class FaceDetector:
+    """The face models: finds and embeds faces, without needing the performer database."""
+
+    def __init__(self, models_dir: "Path | None" = None):
+        """models_dir: directory containing the buffalo_l model bundle. If None,
+        FaceEmbeddingGenerator will auto-detect (DATA_DIR/models first, then ./models)."""
+        self.generator = FaceEmbeddingGenerator(models_dir=models_dir)
+        # The other workers of map_parallel(). An ONNX session may be run from several
+        # threads at once, so on CPU they share its weights. GPUs keep separate sessions.
+        self.detection_pool: list[FaceEmbeddingGenerator] = [
+            self.generator if self.generator.device == "cpu" else FaceEmbeddingGenerator(models_dir=models_dir)
+            for _ in range(DETECTION_POOL_SIZE - 1)
+        ]
+
+    def _generators(self) -> list[FaceEmbeddingGenerator]:
+        return list({id(g): g for g in (self.generator, *self.detection_pool)}.values())
+
+    def load(self) -> None:
+        """Load the models now instead of on first use."""
+        warmup_image = np.zeros((64, 64, 3), dtype=np.uint8)
+        for gen in self._generators():
+            try:
+                gen.detect_faces(warmup_image, min_confidence=0.99)
+            except Exception as e:  # noqa: BLE001 -- retried, and reported, on first use
+                logger.warning("Loading the face models failed: %s", e)
+
+    def unload(self) -> None:
+        for gen in self._generators():
+            gen.unload()
+
+    def detect_faces_parallel(
+        self, frames: list[np.ndarray], min_confidence: float,
+    ) -> list[list[DetectedFace]]:
+        """detect_faces() for many frames at once, spread across this
+        recognizer's detection pool (self.generator + self.detection_pool)
+        instead of one shared generator processing frames one at a time.
+
+        Returns per-frame face lists in the same order as `frames`. Safe to
+        call from a plain synchronous context; callers on an asyncio event
+        loop (e.g. identification_router.py) should run it via
+        `asyncio.to_thread()` since this blocks until every frame is done.
+        """
+        return self.map_parallel(lambda gen, frame: gen.detect_faces(frame, min_confidence=min_confidence), frames)
+
+    def map_parallel(self, fn: Callable[[FaceEmbeddingGenerator, Any], Any], items: list) -> list:
+        """[fn(generator, item), ...] with one thread per entry of the detection pool, in item order."""
+        generators = [self.generator, *self.detection_pool]
+        if len(items) <= 1 or len(generators) <= 1:
+            return [fn(self.generator, item) for item in items]
+
+        work_queue: "queue.Queue[Optional[int]]" = queue.Queue()
+        for i in range(len(items)):
+            work_queue.put(i)
+        for _ in generators:
+            work_queue.put(None)
+
+        results: list = [None] * len(items)
+        # A raw threading.Thread that raises just dies silently (Python
+        # prints the traceback to stderr but nothing propagates to the
+        # caller) -- left alone, a real failure (e.g. a GPU/ROCm inference
+        # error) here would leave that frame's results[i] at its initial
+        # None forever, surfacing much later as a confusing
+        # "'NoneType' object is not iterable" wherever the caller assumes
+        # every entry is a real (possibly empty) list. Capture and re-raise
+        # instead, matching the <=1-generator fallback path above, which
+        # already propagates a detect_faces() exception directly.
+        errors: list[BaseException] = []
+        errors_lock = threading.Lock()
+
+        def _worker(gen: FaceEmbeddingGenerator) -> None:
+            while True:
+                i = work_queue.get()
+                if i is None:
+                    return
+                try:
+                    results[i] = fn(gen, items[i])
+                except BaseException as e:  # noqa: BLE001 -- re-raised below, not swallowed
+                    with errors_lock:
+                        errors.append(e)
+
+        threads = [threading.Thread(target=_worker, args=(gen,), daemon=True) for gen in generators]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        if errors:
+            raise RuntimeError(
+                f"Face detection failed for {len(errors)}/{len(items)} frame(s) "
+                f"in the detection pool: {errors[0]}"
+            ) from errors[0]
+
+        return results
+
+    def set_det_size_for_dims(self, width: int, height: int) -> tuple[int, int]:
+        """Points every detection-pool generator's detector at a canvas
+        sized for (width, height) instead of the fixed production default,
+        rounded up to DET_SIZE_STRIDE (SCRFD's detection head uses strides
+        up to 32, so det_size must be a multiple of that). Returns the
+        det_size actually applied.
+
+        Confirmed via a 500-scene/~40k-tile production benchmark
+        (benchmark/sprite_detsize_benchmark.py) that sizing the detector to
+        a sprite tile's real dimensions instead of the fixed 640x640
+        default is ~3x faster AND slightly more accurate -- InsightFace's
+        SCRFD detector letterboxes *every* input onto whatever fixed square
+        det_size specifies, so a tiny sprite tile (~160x90) forced onto a
+        640x640 canvas pays full 640x640 compute and ends up occupying a
+        tiny fraction of a mostly-empty canvas, off the scale range SCRFD's
+        anchors were tuned for.
+
+        Must be called with every one of this recognizer's generators
+        (self.generator + self.detection_pool) since detect_faces_parallel
+        fans work across all of them -- a caller that only retargeted
+        self.generator would leave pooled workers detecting at the wrong
+        scale. Also must be called only inside the same gpu_compute_lock
+        critical section as the detection call itself, with reset_det_size()
+        called before that lock is released -- det_size is process-wide
+        shared state, so any other caller (a real video-frame identify)
+        that runs before the reset would silently detect faces at sprite
+        scale instead of its own."""
+        det_size = (
+            max(DET_SIZE_STRIDE, ((width + DET_SIZE_STRIDE - 1) // DET_SIZE_STRIDE) * DET_SIZE_STRIDE),
+            max(DET_SIZE_STRIDE, ((height + DET_SIZE_STRIDE - 1) // DET_SIZE_STRIDE) * DET_SIZE_STRIDE),
+        )
+        for gen in self._generators():
+            gen.set_det_size(det_size)
+        return det_size
+
+    def reset_det_size(self) -> None:
+        """Restores every detection-pool generator back to the production
+        default det_size -- see set_det_size_for_dims()'s docstring for why
+        this must run before the shared gpu_compute_lock is released."""
+        default = self.generator.default_det_size()
+        for gen in self._generators():
+            gen.set_det_size(default)
+
+
+class FaceRecognizer(FaceDetector):
     """Recognize faces against the performer database."""
 
-    def __init__(self, db_config: DatabaseConfig, models_dir: "Path | None" = None):
+    def __init__(
+        self, db_config: DatabaseConfig, models_dir: "Path | None" = None, detector: Optional[FaceDetector] = None,
+    ):
         """
         Initialize the recognizer.
 
         Args:
             db_config: Database configuration with paths to index files
-            models_dir: Directory containing the buffalo_l model bundle.
-                If None, FaceEmbeddingGenerator will auto-detect
-                (DATA_DIR/models first, then ./models).
+            models_dir: See FaceDetector
+            detector: Use these models, whoever loads and unloads them. Without it,
+                the recognizer loads its own.
         """
         self.db_config = db_config
-        self.generator = FaceEmbeddingGenerator(models_dir=models_dir)
-        # Extra generators for detect_faces_parallel() -- see DETECTION_POOL_SIZE.
-        self.detection_pool: list[FaceEmbeddingGenerator] = [
-            FaceEmbeddingGenerator(models_dir=models_dir) for _ in range(DETECTION_POOL_SIZE - 1)
-        ]
-        # Force every generator's lazy buffalo_l session to load now, during
-        # this already-slow init, rather than on whichever request happens
-        # to hit each pooled instance first.
-        _warmup_image = np.zeros((64, 64, 3), dtype=np.uint8)
-        for _gen in (self.generator, *self.detection_pool):
-            try:
-                _gen.detect_faces(_warmup_image, min_confidence=0.99)
-            except Exception:
-                pass
+        if detector is None:
+            detector = FaceDetector(models_dir)
+            detector.load()
+        self.use_detector(detector)
 
         # Load index
         print(f"Loading embedding index from {db_config.embedding_index_path}...")
@@ -227,6 +356,10 @@ class FaceRecognizer:
         if db_config.sqlite_db_path and db_config.sqlite_db_path.exists():
             print(f"Loading SQLite database from {db_config.sqlite_db_path}...")
             self.db_reader = PerformerDatabaseReader(str(db_config.sqlite_db_path))
+
+    def use_detector(self, detector: FaceDetector) -> None:
+        self.generator = detector.generator
+        self.detection_pool = detector.detection_pool
 
     def _load_stashbox_siblings(self) -> None:
         sqlite_path = self.db_config.sqlite_db_path
@@ -516,109 +649,6 @@ class FaceRecognizer:
             print(f"Could not resolve endpoint priority order (linked-candidate collapse will fall back to "
                   f"match score for any group with no stashbox member): {e}")
             return []
-
-    def detect_faces_parallel(
-        self, frames: list[np.ndarray], min_confidence: float,
-    ) -> list[list[DetectedFace]]:
-        """detect_faces() for many frames at once, spread across this
-        recognizer's detection pool (self.generator + self.detection_pool)
-        instead of one shared generator processing frames one at a time.
-
-        Returns per-frame face lists in the same order as `frames`. Safe to
-        call from a plain synchronous context; callers on an asyncio event
-        loop (e.g. identification_router.py) should run it via
-        `asyncio.to_thread()` since this blocks until every frame is done.
-        """
-        generators = [self.generator, *self.detection_pool]
-        if len(frames) <= 1 or len(generators) <= 1:
-            return [self.generator.detect_faces(f, min_confidence=min_confidence) for f in frames]
-
-        work_queue: "queue.Queue[Optional[int]]" = queue.Queue()
-        for i in range(len(frames)):
-            work_queue.put(i)
-        for _ in generators:
-            work_queue.put(None)
-
-        results: list[Optional[list[DetectedFace]]] = [None] * len(frames)
-        # A raw threading.Thread that raises just dies silently (Python
-        # prints the traceback to stderr but nothing propagates to the
-        # caller) -- left alone, a real failure (e.g. a GPU/ROCm inference
-        # error) here would leave that frame's results[i] at its initial
-        # None forever, surfacing much later as a confusing
-        # "'NoneType' object is not iterable" wherever the caller assumes
-        # every entry is a real (possibly empty) list. Capture and re-raise
-        # instead, matching the <=1-generator fallback path above, which
-        # already propagates a detect_faces() exception directly.
-        errors: list[BaseException] = []
-        errors_lock = threading.Lock()
-
-        def _worker(gen: FaceEmbeddingGenerator) -> None:
-            while True:
-                i = work_queue.get()
-                if i is None:
-                    return
-                try:
-                    results[i] = gen.detect_faces(frames[i], min_confidence=min_confidence)
-                except BaseException as e:  # noqa: BLE001 -- re-raised below, not swallowed
-                    with errors_lock:
-                        errors.append(e)
-
-        threads = [threading.Thread(target=_worker, args=(gen,), daemon=True) for gen in generators]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-
-        if errors:
-            raise RuntimeError(
-                f"Face detection failed for {len(errors)}/{len(frames)} frame(s) "
-                f"in the detection pool: {errors[0]}"
-            ) from errors[0]
-
-        return results
-
-    def set_det_size_for_dims(self, width: int, height: int) -> tuple[int, int]:
-        """Points every detection-pool generator's detector at a canvas
-        sized for (width, height) instead of the fixed production default,
-        rounded up to DET_SIZE_STRIDE (SCRFD's detection head uses strides
-        up to 32, so det_size must be a multiple of that). Returns the
-        det_size actually applied.
-
-        Confirmed via a 500-scene/~40k-tile production benchmark
-        (benchmark/sprite_detsize_benchmark.py) that sizing the detector to
-        a sprite tile's real dimensions instead of the fixed 640x640
-        default is ~3x faster AND slightly more accurate -- InsightFace's
-        SCRFD detector letterboxes *every* input onto whatever fixed square
-        det_size specifies, so a tiny sprite tile (~160x90) forced onto a
-        640x640 canvas pays full 640x640 compute and ends up occupying a
-        tiny fraction of a mostly-empty canvas, off the scale range SCRFD's
-        anchors were tuned for.
-
-        Must be called with every one of this recognizer's generators
-        (self.generator + self.detection_pool) since detect_faces_parallel
-        fans work across all of them -- a caller that only retargeted
-        self.generator would leave pooled workers detecting at the wrong
-        scale. Also must be called only inside the same gpu_compute_lock
-        critical section as the detection call itself, with reset_det_size()
-        called before that lock is released -- det_size is process-wide
-        shared state, so any other caller (a real video-frame identify)
-        that runs before the reset would silently detect faces at sprite
-        scale instead of its own."""
-        det_size = (
-            max(DET_SIZE_STRIDE, ((width + DET_SIZE_STRIDE - 1) // DET_SIZE_STRIDE) * DET_SIZE_STRIDE),
-            max(DET_SIZE_STRIDE, ((height + DET_SIZE_STRIDE - 1) // DET_SIZE_STRIDE) * DET_SIZE_STRIDE),
-        )
-        for gen in (self.generator, *self.detection_pool):
-            gen.set_det_size(det_size)
-        return det_size
-
-    def reset_det_size(self) -> None:
-        """Restores every detection-pool generator back to the production
-        default det_size -- see set_det_size_for_dims()'s docstring for why
-        this must run before the shared gpu_compute_lock is released."""
-        default = self.generator.default_det_size()
-        for gen in (self.generator, *self.detection_pool):
-            gen.set_det_size(default)
 
     def recognize_face_v2(
         self,

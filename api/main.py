@@ -28,8 +28,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from config import DatabaseConfig
-from recognizer import FaceRecognizer
+from recognizer import FaceDetector, FaceRecognizer
 from recommendations_router import router as recommendations_router, init_recommendations, set_db_version
+import identification_router as identification_router_module
 from identification_router import router as identification_router, init_identification_router, update_identification_globals
 from stashbox_router import router as stashbox_router, init_stashbox_router
 from database_health_router import router as database_health_router, init_database_health_router, update_database_health_globals
@@ -53,39 +54,12 @@ logger = logging.getLogger(__name__)
 db_updater: Optional[DatabaseUpdater] = None
 
 # Resource group name for face recognition resources
-FACE_RECOGNITION_RESOURCE = "face_recognition"
+FACE_MODELS_RESOURCE = "face_models"  # finds and embeds faces
+FACE_RECOGNITION_RESOURCE = "face_recognition"  # the performer database and its index
 
 
-def _load_face_recognition(data_dir: Path) -> dict:
-    """Loader for face recognition resource group.
-
-    Loads the face recognition database and returns it as a dict. This
-    function is called by ResourceManager.require() on first access.
-
-    Uses the model manager to resolve ONNX model paths, checking the
-    data volume (DATA_DIR/models/) first and falling back to local
-    ./models/ for development.
-
-    Args:
-        data_dir: Path to the data directory containing DB files.
-
-    Returns:
-        Dict with keys: recognizer, db_manifest.
-
-    Raises:
-        Exception: on any failure during loading.
-    """
+def _face_models_dir() -> Optional[Path]:
     from model_manager import get_model_manager
-
-    print(f"Loading face database from {data_dir}...")
-
-    db_config = DatabaseConfig(data_dir=data_dir)
-
-    # Load manifest for database info
-    db_manifest = {}
-    if db_config.manifest_json_path.exists():
-        with open(db_config.manifest_json_path) as f:
-            db_manifest = json.load(f)
 
     # Determine models directory from model manager. buffalo_l_detection's
     # file path is "models/buffalo_l/det_10g.onnx" (insightface's own
@@ -97,15 +71,75 @@ def _load_face_recognition(data_dir: Path) -> dict:
     buffalo_rec_path = mgr.get_model_path("buffalo_l_recognition")
 
     if buffalo_det_path and buffalo_rec_path:
-        models_dir = buffalo_det_path.parent.parent.parent
-    else:
-        # Not downloaded via the Settings UI -- embeddings.py's own
-        # auto-detect (DATA_DIR/models, then ./models) still works,
-        # falling back to insightface's own on-first-use download if
-        # neither has the files yet either.
-        models_dir = None
+        return buffalo_det_path.parent.parent.parent
+    # Not downloaded via the Settings UI -- embeddings.py's own
+    # auto-detect (DATA_DIR/models, then ./models) still works,
+    # falling back to insightface's own on-first-use download if
+    # neither has the files yet either.
+    return None
 
-    recognizer = FaceRecognizer(db_config, models_dir=models_dir)
+
+# Measured on CPU: the peak while three images are searched at once
+_FACE_MODELS_BYTES = 500 * 1024 ** 2
+# Measured: loading the JSON files takes about this many times their size
+_JSON_MEMORY_FACTOR = 4
+
+
+def _load_face_models() -> FaceDetector:
+    """Loader for the face models resource group."""
+    memory_guard.check_room(_FACE_MODELS_BYTES, "face models")
+    detector = FaceDetector(_face_models_dir())
+    detector.load()
+    update_identification_globals(detector=detector)
+    return detector
+
+
+def _unload_face_models() -> None:
+    detector = identification_router_module._detector  # not from the resource manager: it holds its lock here
+    update_identification_globals(detector=None)
+    if detector:
+        detector.unload()  # a loaded recognizer still refers to it
+
+
+def _file_size(path: Optional[Path]) -> int:
+    return path.stat().st_size if path and path.exists() else 0
+
+
+def _load_face_recognition(data_dir: Path) -> dict:
+    """Loader for face recognition resource group.
+
+    Loads the face recognition database and returns it as a dict. This
+    function is called by ResourceManager.require() on first access.
+
+    Args:
+        data_dir: Path to the data directory containing DB files.
+
+    Returns:
+        Dict with keys: recognizer, db_manifest.
+
+    Raises:
+        Exception: on any failure during loading.
+    """
+    print(f"Loading face database from {data_dir}...")
+
+    db_config = DatabaseConfig(data_dir=data_dir)
+
+    index_bytes = _file_size(db_config.embedding_index_path)
+    json_bytes = sum(map(_file_size, (
+        db_config.faces_json_path, db_config.performers_json_path, db_config.face_yaw_json_path,
+        db_config.performer_links_json_path, db_config.aliases_json_path,
+    )))
+    memory_guard.check_room(index_bytes + _JSON_MEMORY_FACTOR * json_bytes, "performer database")
+
+    # Load manifest for database info
+    db_manifest = {}
+    if db_config.manifest_json_path.exists():
+        with open(db_config.manifest_json_path) as f:
+            db_manifest = json.load(f)
+
+    # Without the models: they are a resource group of their own, attached by update_identification_globals()
+    recognizer = FaceRecognizer(db_config, detector=FaceDetector(_face_models_dir()))
+    memory_guard.set_index_bytes(index_bytes)
     print("Face database loaded successfully!")
 
     # Set DB version for fingerprint tracking
@@ -144,6 +178,7 @@ def _unload_face_recognition(data_dir: Path) -> None:
         with open(db_config.manifest_json_path) as f:
             manifest = json.load(f)
 
+    memory_guard.set_index_bytes(0)
     update_identification_globals(
         recognizer=None,
         db_manifest=manifest,
@@ -191,7 +226,7 @@ def refresh_local_performer_index() -> bool:
 
     Deliberately does NOT go through reload_database()'s
     unload()+require() -- that tears down and reloads the entire
-    face_recognition resource group (buffalo_l models, the main
+    face_recognition resource group (the main
     multi-hundred-thousand-face DB index, *and* the local index), all to
     pick up a change that only ever touches the small local index.
     Confirmed live: with the auto-sync hook on, every single performer
@@ -287,6 +322,7 @@ async def lifespan(app: FastAPI):
         loader=lambda: _load_face_recognition(data_dir),
         unloader=lambda: _unload_face_recognition(data_dir),
     )
+    resource_mgr.register(FACE_MODELS_RESOURCE, loader=_load_face_models, unloader=_unload_face_models)
     # Face recognition is now eager-loaded in the background once settings
     # are ready (see the require() call below, after init_settings()) --
     # only the *unload* side stays lazy, governed by idle_unload_minutes.
@@ -372,8 +408,15 @@ async def lifespan(app: FastAPI):
     # per-group lock means a request arriving mid-load just waits on this
     # same in-flight load rather than double-loading.
     async def _load_when_memory_allows() -> None:
-        await memory_guard.wait()
-        await asyncio.to_thread(resource_mgr.require, FACE_RECOGNITION_RESOURCE)
+        # Database first: without one, the models are of no use either
+        for name in (FACE_RECOGNITION_RESOURCE, FACE_MODELS_RESOURCE):
+            while True:
+                await memory_guard.wait()
+                try:
+                    await asyncio.to_thread(resource_mgr.require, name)
+                    break
+                except memory_guard.NotEnoughMemory:
+                    pass  # paused now, so wait() waits until it fits
 
     memory_task = asyncio.create_task(memory_guard.monitor())  # its first check runs before the load below
     asyncio.create_task(_load_when_memory_allows())
@@ -480,7 +523,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Stash Sense API",
     description="Face recognition and recommendations engine for Stash",
-    version="0.53.1",
+    version="0.54.0",
     lifespan=lifespan,
 )
 

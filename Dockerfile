@@ -77,6 +77,9 @@ RUN mkdir -p /data
 
 ENV DATA_DIR=/data
 ENV PYTHONUNBUFFERED=1
+# Return freed image buffers to the system at once. By default glibc keeps them, per thread:
+# scanning three images in parallel peaked at 1.6-1.9GB instead of 0.5GB (and was ~10% faster).
+ENV MALLOC_MMAP_THRESHOLD_=1048576
 
 EXPOSE 5000
 

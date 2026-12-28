@@ -8,8 +8,10 @@ lets a stopped or restarted run carry on where it left off. A full run forgets
 them all first.
 """
 
+import asyncio
 import logging
 import os
+import time
 
 from fastapi import HTTPException
 
@@ -19,6 +21,7 @@ from .base import BaseAnalyzer, AnalysisResult
 logger = logging.getLogger(__name__)
 
 PAGE_SIZE = 100
+ROUND_SECONDS = 15 * 60  # how long to look for faces before identifying them
 
 
 def _gallery_title(gallery: dict) -> str:
@@ -48,12 +51,12 @@ class GalleryFaceMatchAnalyzer(BaseAnalyzer):
 
     async def run(self, incremental: bool = True) -> AnalysisResult:
         # Lazy import: circular, see scene_face_match.py
-        from identification_router import GalleryIdentifyRequest, identify_gallery_images, require_db_available
+        from identification_router import _require_database, load_when_memory_allows
 
-        if not await memory_guard.wait(self.is_stop_requested):
-            return AnalysisResult(0, 0, interrupted=True)
         try:
-            await require_db_available()
+            # only checks that it can be loaded; see the rounds below
+            if not await load_when_memory_allows(_require_database, self.is_stop_requested):
+                return AnalysisResult(0, 0, interrupted=True)
         except HTTPException as e:
             logger.warning("[gallery_face_match] Face recognition unavailable, skipping run: %s", e.detail)
             return AnalysisResult(0, 0, errors=[str(e.detail)], summary=f"Nothing scanned: {e.detail}")
@@ -83,40 +86,57 @@ class GalleryFaceMatchAnalyzer(BaseAnalyzer):
         ]
         self.set_items_total(len(todo))
 
-        done = matched = created = failed = 0
-        interrupted = False
+        done = matched = created = failed = started = 0
         errors: list[str] = []
-        for gallery in todo:
-            if self.is_stop_requested():
-                interrupted = True
-                break
-            gallery_id, title = str(gallery["id"]), _gallery_title(gallery)
-
-            def on_image(i: int, total_images: int, title: str = title) -> None:
-                if i % 10 == 0 and self._job_label_callback:
-                    self._job_label_callback(f"{title}: image {i}/{total_images}")
-
+        while started < len(todo) and not self.is_stop_requested():
+            # First only the models are loaded, then only the performer database, never both
+            # (unless a request needs them meanwhile).
+            # ponytail: found faces are kept in memory, so a restart repeats up to ROUND_SECONDS
+            # of work; store them if that ever hurts.
+            round_: list[tuple[dict, asyncio.Event, asyncio.Task]] = []
             try:
-                result = await identify_gallery_images(
-                    GalleryIdentifyRequest(gallery_id=gallery_id), self.is_stop_requested, on_image,
-                )
-                if result.incomplete and self.is_stop_requested():
-                    interrupted = True
-                    break  # half a gallery would give misleading counts; the next run redoes it
-                if result.performers:
-                    matched += 1
-                created += self._save(gallery_id, title, result)
-                if result.incomplete:
-                    failed += 1
-                    errors.append(f"Gallery {gallery_id}: {'; '.join(result.errors[:1]) or 'no image could be read'}")
-                else:
-                    self.rec_db.mark_gallery_scanned(gallery_id, gallery["image_count"])
-            except Exception as e:
-                failed += 1
-                errors.append(f"Gallery {gallery_id}: {e}")
-                logger.warning("[gallery_face_match] Gallery %s failed: %s", gallery_id, e)
-            done += 1
-            self.update_progress(done, created)
+                memory_guard.unload_if_unused("face_recognition")
+                deadline = time.monotonic() + ROUND_SECONDS
+                while started < len(todo) and time.monotonic() < deadline and not self.is_stop_requested():
+                    gallery = todo[started]
+                    search, paused = asyncio.Event(), asyncio.Event()
+                    task = asyncio.create_task(self._identify(gallery, search, paused))
+                    task.add_done_callback(lambda _, paused=paused: paused.set())
+                    round_.append((gallery, search, task))
+                    await paused.wait()
+                    started += 1
+                    self.update_progress(started, created)
+
+                memory_guard.unload_if_unused("face_models")
+                if self._job_label_callback:
+                    self._job_label_callback(f"Searching the performer database for {len(round_):,} gallery(s)")
+                for gallery, search, task in round_:
+                    gallery_id = str(gallery["id"])
+                    search.set()
+                    try:
+                        result = await task
+                        if result.incomplete and self.is_stop_requested():
+                            continue  # half a gallery would give misleading counts; the next run redoes it
+                        if result.performers:
+                            matched += 1
+                        created += self._save(gallery_id, _gallery_title(gallery), result)
+                        if result.incomplete:
+                            failed += 1
+                            errors.append(
+                                f"Gallery {gallery_id}: {'; '.join(result.errors[:1]) or 'no image could be read'}"
+                            )
+                        else:
+                            self.rec_db.mark_gallery_scanned(gallery_id, gallery["image_count"])
+                    except Exception as e:
+                        failed += 1
+                        errors.append(f"Gallery {gallery_id}: {e}")
+                        logger.warning("[gallery_face_match] Gallery %s failed: %s", gallery_id, e)
+                    done += 1
+                self.update_progress(started, created)
+            finally:
+                for _, _, task in round_:
+                    task.cancel()  # no effect on finished ones
+        interrupted = done < len(todo)
 
         summary = f"{done:,} gallery(s) scanned, {matched:,} with performers found"
         if failed:
@@ -124,6 +144,23 @@ class GalleryFaceMatchAnalyzer(BaseAnalyzer):
         if interrupted:
             summary += f", stopped with {len(todo) - done:,} left"
         return AnalysisResult(done, created, errors=errors, summary=summary, interrupted=interrupted)
+
+    async def _identify(self, gallery: dict, search: asyncio.Event, paused: asyncio.Event):
+        """Scan one gallery. Sets `paused` once all faces are found, then waits for `search`."""
+        from identification_router import GalleryIdentifyRequest, identify_gallery_images
+
+        def on_image(i: int, total_images: int) -> None:
+            if self._job_label_callback:
+                self._job_label_callback(f"{_gallery_title(gallery)}: image {i}/{total_images}")
+
+        async def before_search() -> None:
+            paused.set()
+            await search.wait()
+
+        return await identify_gallery_images(
+            GalleryIdentifyRequest(gallery_id=str(gallery["id"])), self.is_stop_requested, on_image,
+            before_search=before_search,
+        )
 
     def _drop_outdated(self, candidate_ids: set[str]) -> None:
         """Delete pending results for galleries that were deleted or given performers in Stash

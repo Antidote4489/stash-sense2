@@ -33,7 +33,6 @@ from typing import Optional
 
 from fastapi import HTTPException
 
-import memory_guard
 from scene_matcher import match_universal_id as _match_universal_id
 
 from .base import BaseAnalyzer, AnalysisResult
@@ -118,13 +117,12 @@ class SceneFaceMatchAnalyzer(BaseAnalyzer):
         # finished defining the names identification_router itself imports
         # back from recommendations_router. See scene_matcher.py for the
         # same pattern/reasoning.
-        from identification_router import require_db_available, SceneIdentifyRequest
+        from identification_router import load_when_memory_allows, require_db_available, SceneIdentifyRequest
         from scene_batch_orchestrator import SceneBatchSpec, identify_scenes_batched
 
-        if not await memory_guard.wait(self.is_stop_requested):
-            return AnalysisResult(0, 0, interrupted=True)
         try:
-            await require_db_available()
+            if not await load_when_memory_allows(require_db_available, self.is_stop_requested):
+                return AnalysisResult(0, 0, interrupted=True)
         except HTTPException as e:
             logger.warning("[scene_face_match] Face recognition unavailable, skipping run: %s", e.detail)
             return AnalysisResult(items_processed=0, recommendations_created=0, errors=[str(e.detail)])

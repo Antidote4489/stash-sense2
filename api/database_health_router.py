@@ -141,9 +141,10 @@ async def health_check(plugin_version: Optional[str] = None):
     face_recognition_loading = False
     try:
         from resource_manager import get_resource_manager
-        status = get_resource_manager().get_status().get("face_recognition")
-        if status:
-            face_recognition_loading = status["loading"]
+        status = get_resource_manager().get_status()
+        face_recognition_loading = any(
+            status[name]["loading"] for name in ("face_recognition", "face_models") if name in status
+        )
     except RuntimeError:
         pass  # ResourceManager not initialized yet (very early startup)
 

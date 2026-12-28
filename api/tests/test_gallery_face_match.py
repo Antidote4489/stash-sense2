@@ -46,7 +46,7 @@ async def _scan(db, galleries, results, incremental=True, stop_after=None):
     analyzer = GalleryFaceMatchAnalyzer(stash, db)
     calls = []
 
-    async def identify(request, should_stop, on_image):
+    async def identify(request, should_stop, on_image, before_search):
         calls.append(request.gallery_id)
         if stop_after == len(calls):
             analyzer.request_stop()
@@ -54,9 +54,11 @@ async def _scan(db, galleries, results, incremental=True, stop_after=None):
         r = results[request.gallery_id]
         if isinstance(r, Exception):
             raise r
+        await before_search()
         return r
 
-    with patch.object(ident, "require_db_available", AsyncMock()), \
+    with patch.object(ident, "_require_database", AsyncMock()), \
+         patch("memory_guard.unload_if_unused"), \
          patch.object(ident, "identify_gallery_images", identify):
         return await analyzer.run(incremental), calls
 
@@ -99,6 +101,32 @@ async def test_stop_keeps_finished_galleries_and_resumes(db):
     assert result.interrupted and len(_recs(db)) == 1
     _, calls = await _scan(db, galleries, results)
     assert calls == ["2", "3"]
+
+
+async def test_models_and_database_are_never_needed_together(db, monkeypatch):
+    """Each round finds all faces first, then unloads the models, then searches the database."""
+    import analyzers.gallery_face_match as module
+    log, clock = [], [0]
+    monkeypatch.setattr(module, "ROUND_SECONDS", 2)
+    monkeypatch.setattr(module, "time", MagicMock(monotonic=lambda: clock[0]))
+    monkeypatch.setattr("memory_guard.unload_if_unused", lambda name: log.append(f"unload {name}"))
+
+    async def identify(request, should_stop, on_image, before_search):
+        clock[0] += 1
+        log.append(f"detect {request.gallery_id}")
+        await before_search()
+        log.append(f"search {request.gallery_id}")
+        return _result(request.gallery_id, [_performer(1)])
+
+    stash = MagicMock()
+    stash.get_galleries_without_performers = AsyncMock(return_value=([_gallery(i) for i in (1, 2, 3)], 3))
+    with patch.object(ident, "_require_database", AsyncMock()), patch.object(ident, "identify_gallery_images", identify):
+        result = await GalleryFaceMatchAnalyzer(stash, db).run()
+    assert log == [
+        "unload face_recognition", "detect 1", "detect 2", "unload face_models", "search 1", "search 2",
+        "unload face_recognition", "detect 3", "unload face_models", "search 3",
+    ]
+    assert not result.interrupted and len(_recs(db)) == 3
 
 
 async def test_results_for_galleries_tagged_or_deleted_meanwhile_are_dropped(db):
@@ -216,20 +244,22 @@ def manual(db):
     gate = asyncio.Event()
     outcome = {"result": _result(1, [_performer(1)])}
 
-    async def scan_images(request, should_stop, on_image):
+    async def detect(request, should_stop, on_image):
         on_image(0, 4)
         on_image(1, 4)
         await gate.wait()
-        if should_stop():
-            return _result(1, incomplete=True)
         if isinstance(outcome["result"], Exception):
             raise outcome["result"]
+        return ident._GalleryFaces(total_images=5, incomplete=should_stop())
+
+    async def match(request, found, should_stop):
         return outcome["result"]
 
     with patch.object(rr, "rec_db", db), patch.dict(ident._gallery_scans, clear=True), \
          patch.object(ident, "require_db_available", AsyncMock()), \
          patch.object(ident, "_SCAN_WAIT_INTERVAL", 0), \
-         patch.object(ident, "_scan_gallery_images", scan_images):
+         patch.object(ident, "_detect_gallery_faces", detect), \
+         patch.object(ident, "_match_gallery_faces", match):
         yield gate, outcome
 
 

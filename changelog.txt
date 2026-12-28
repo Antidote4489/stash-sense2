@@ -1,5 +1,14 @@
 ## 2026-12-28
 
+### 0.54.0 (sidecar)
+- Improvement: gallery scans search several images for faces at once and download the next ones meanwhile.
+- Improvement: on CPU, parallel face detection shares one copy of the models, so `DETECTION_POOL_SIZE` above 1 now
+  needs little extra memory. Scene scans with the default of 3 are faster and use far less RAM.
+- Improvement: Gallery Face Recommendations never needs the face models and the performer database in memory at the
+  same time. It finds faces for about 15 minutes, then identifies them all, so results arrive in batches.
+- Fix: the low-memory pause counted the performer index as free memory, so a server could hang before it paused.
+- Fix: the face models and performer database are only loaded if they fit in memory; tasks wait until they do.
+
 ### 0.53.1 (sidecar)
 - Fix: face recognition could stay paused for low memory although enough was free, because memory used by the
   scenes being processed counted as needed to load the models again.

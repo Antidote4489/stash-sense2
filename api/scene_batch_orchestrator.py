@@ -73,8 +73,8 @@ async def identify_scenes_batched(
     batch, then computes every scene in that batch, then moves on.
 
     `before_scene`, if given, is awaited before each individual unit of
-    work (once per normal scene; once per vaapi-batch scene's prepare step
-    and again before its compute step). Callers should pass
+    work (once per normal scene; once per vaapi batch and again before each
+    of its scenes' compute step). Callers should pass
     require_db_available here -- a long batch job calling straight into
     _identify_scene_impl/_extract_scene_frames/_identify_scene_compute
     bypasses the FastAPI Depends() that normally re-touches the idle timer
@@ -95,7 +95,12 @@ async def identify_scenes_batched(
     the whole batch's duration (confirmed live: a 100-scene page produced a
     visibly regressing fingerprint-coverage count in the Settings UI).
     """
-    from identification_router import _identify_scene_impl, _scene_needs_vaapi
+    from identification_router import _identify_scene_impl, _scene_needs_vaapi, load_when_memory_allows
+
+    async def ready() -> bool:
+        if before_scene:
+            return await load_when_memory_allows(before_scene, is_stop_requested)
+        return await memory_guard.wait(is_stop_requested)
 
     normal_specs = [s for s in specs if not _scene_needs_vaapi(s.width, s.height)]
     vaapi_specs = [s for s in specs if _scene_needs_vaapi(s.width, s.height)]
@@ -103,12 +108,10 @@ async def identify_scenes_batched(
     for spec in normal_specs:
         if is_stop_requested and is_stop_requested():
             return
-        if not await memory_guard.wait(is_stop_requested):
-            return
         try:
+            if not await ready():
+                return
             with memory_guard.in_use():
-                if before_scene:
-                    await before_scene()
                 if on_scene_start:
                     await on_scene_start(spec.scene_id)
                 response = await _identify_scene_impl(spec.request)
@@ -123,8 +126,13 @@ async def identify_scenes_batched(
 
         # A whole batch is one unit of work for memory_guard: stopping halfway
         # would leave scenes on_scene_start already marked looking broken.
-        if not await memory_guard.wait(is_stop_requested):
-            return
+        try:
+            if not await ready():
+                return
+        except Exception as e:
+            for spec in batch:
+                yield spec.scene_id, e
+            continue
         with memory_guard.in_use():
             async for outcome in _identify_vaapi_batch(batch, before_scene, on_scene_start):
                 yield outcome
@@ -151,8 +159,6 @@ async def _identify_vaapi_batch(
     prepared: list[tuple[SceneBatchSpec, PreparedSceneIdentify]] = []
     for spec in batch:
         try:
-            if before_scene:
-                await before_scene()  # sprite tiles need the models too
             result = await _prepare_scene_identify(spec.request)
         except Exception as e:
             yield spec.scene_id, e

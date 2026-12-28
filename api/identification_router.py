@@ -12,8 +12,8 @@ import logging
 import os
 import time
 from collections import defaultdict
-from dataclasses import dataclass
-from typing import Callable, Optional
+from dataclasses import dataclass, field as dataclass_field
+from typing import Awaitable, Callable, Optional
 
 import httpx
 import numpy as np
@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 
 import face_config
 import memory_guard
-from recognizer import FaceRecognizer, PerformerMatch, RecognitionResult
+from recognizer import DETECTION_POOL_SIZE, FaceRecognizer, PerformerMatch, RecognitionResult
 from embeddings import load_image, DetectedFace, FaceEmbedding, gpu_compute_lock
 from frame_extractor import (
     ExtractionResult,
@@ -93,6 +93,7 @@ def _scene_needs_vaapi(width: Optional[int], height: Optional[int]) -> bool:
 
 # Module-level globals set by init
 _recognizer = None
+_detector = None  # the face models (recognizer.FaceDetector), loaded and unloaded separately
 _db_manifest = {}
 _db_updater = None
 _stash_url = ""
@@ -134,11 +135,16 @@ _UNSET = object()  # sentinel to distinguish "not provided" from None
 def update_identification_globals(
     recognizer=_UNSET,
     db_manifest=_UNSET,
+    detector=_UNSET,
 ):
     """Update globals after a database hot-swap or idle unload."""
-    global _recognizer, _db_manifest
+    global _recognizer, _db_manifest, _detector
+    if detector is not _UNSET:
+        _detector = detector
     if recognizer is not _UNSET:
         _recognizer = recognizer
+    if _recognizer is not None and _detector is not None:
+        _recognizer.use_detector(_detector)
     if db_manifest is not _UNSET:
         _db_manifest = db_manifest
 
@@ -393,8 +399,46 @@ async def _fetch_missing_images(all_matches: list[PerformerMatch]) -> None:
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
+def _db_update_running() -> bool:
+    return bool(_db_updater) and _db_updater._state.status in (UpdateStatus.SWAPPING, UpdateStatus.RELOADING)
+
+
+async def _require_models() -> None:
+    """require_db_available() for the face models alone: enough to find faces, not to identify them."""
+    from resource_manager import get_resource_manager
+    try:
+        mgr = get_resource_manager()
+        if _detector is None:
+            await asyncio.to_thread(mgr.require, "face_models")
+        else:
+            mgr.touch("face_models")
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"Face models unavailable: {e}")
+
+
 async def require_db_available():
-    """Ensure face recognition is loaded, return 503 if unavailable.
+    """Ensure the performer database and the face models are loaded."""
+    await _require_database()
+    await _require_models()
+
+
+async def load_when_memory_allows(
+    load: Callable[[], Awaitable[None]], should_stop: Optional[Callable[[], bool]] = None,
+) -> bool:
+    """memory_guard.wait() plus load() (require_db_available or part of it), for background work: waits
+    again if there is no room to load. False if stopped. Never call it inside memory_guard.in_use()."""
+    while await memory_guard.wait(should_stop):
+        try:
+            await load()
+            return True
+        except HTTPException:
+            if not memory_guard.is_paused():
+                raise
+    return False
+
+
+async def _require_database():
+    """Ensure the performer database is loaded, return 503 if unavailable.
 
     Normally already loaded by main.py's startup eager-load task by the
     time any real request arrives; this is the fallback path (still eager
@@ -403,9 +447,7 @@ async def require_db_available():
     request is retrying. Returns 503 if a database update is in progress
     or if loading fails.
     """
-    if _db_updater and _db_updater._state.status in (
-        UpdateStatus.SWAPPING, UpdateStatus.RELOADING,
-    ):
+    if _db_update_running():
         raise HTTPException(
             status_code=503,
             detail="Database update in progress",
@@ -655,6 +697,9 @@ _gallery_scans: dict[str, _GalleryScan] = {}
 
 _SCAN_WAIT_INTERVAL = 1.0
 
+MIN_GALLERY_FACE_SIZE = 40  # pixels
+GALLERY_CHUNK_SIZE = 2 * DETECTION_POOL_SIZE  # images per map_parallel() call; live requests wait for one at most
+
 
 def _gallery_scan_blocker(scan: _GalleryScan) -> Optional[str]:
     """What has to finish before this scan may begin, or None. One gallery is
@@ -740,8 +785,7 @@ def _register_gallery_scan(gallery_id: str, scan: _GalleryScan) -> None:
 
 async def _run_manual_gallery_scan(gallery_id: str, scan: _GalleryScan) -> None:
     try:
-        if await memory_guard.wait(lambda: scan.stop):
-            await require_db_available()
+        await load_when_memory_allows(require_db_available, lambda: scan.stop)
         result = await identify_gallery_images(GalleryIdentifyRequest(gallery_id=gallery_id), scan=scan)
         if result.total_images and not result.images_processed and not scan.stop:
             scan.error = result.errors[0] if result.errors else "No image could be read"
@@ -757,11 +801,14 @@ async def identify_gallery_images(
     should_stop: Callable[[], bool] = lambda: False,
     on_image: Callable[[int, int], None] = lambda done, total: None,
     scan: Optional[_GalleryScan] = None,
+    before_search: Optional[Callable[[], Awaitable[None]]] = None,
 ) -> GalleryIdentifyResponse:
     """Scan a gallery, tracking progress and storing the result for the status
     endpoint. Shared by the endpoints above and the background job
     (analyzers/gallery_face_match.py). should_stop is checked between images;
-    on_image(done, total) reports progress."""
+    on_image(done, total) reports progress. before_search is awaited once all
+    faces are found, before the performer database is needed; other galleries
+    may be scanned meanwhile."""
     gallery_id = request.gallery_id
     scan = scan or _GalleryScan()
     current = _gallery_scans.get(gallery_id)
@@ -769,6 +816,10 @@ async def identify_gallery_images(
         raise HTTPException(status_code=409, detail="This gallery is already being scanned")
     if current is not scan:
         _register_gallery_scan(gallery_id, scan)
+
+    stopped = GalleryIdentifyResponse(
+        gallery_id=gallery_id, total_images=0, images_processed=0, faces_detected=0, performers=[], incomplete=True,
+    )
 
     def stopping() -> bool:
         return scan.stop or should_stop()
@@ -783,13 +834,17 @@ async def identify_gallery_images(
         while blocker := _gallery_scan_blocker(scan):
             scan.waiting_for = blocker
             if stopping():
-                return GalleryIdentifyResponse(
-                    gallery_id=gallery_id, total_images=0, images_processed=0, faces_detected=0,
-                    performers=[], incomplete=True,
-                )
+                return stopped
             await asyncio.sleep(_SCAN_WAIT_INTERVAL)
         scan.waiting_for = None
-        result = await _scan_gallery_images(request, stopping, progress)
+        found = await _detect_gallery_faces(request, stopping, progress)
+        if found.incomplete and stopping():
+            return stopped
+        if before_search:
+            scan.waiting_for = "the other galleries of this round"
+            await before_search()
+            scan.waiting_for = None
+        result = await _match_gallery_faces(request, found, stopping)
         # A stopped or completely failed scan must not replace an earlier good result
         if not (result.incomplete and stopping()) and (result.images_processed or not result.total_images):
             get_rec_db().save_gallery_result(gallery_id, result.model_dump())
@@ -798,11 +853,20 @@ async def identify_gallery_images(
         scan.running = False
 
 
-async def _scan_gallery_images(
-    request: GalleryIdentifyRequest, should_stop: Callable[[], bool], on_image: Callable[[int, int], None],
-) -> GalleryIdentifyResponse:
-    t_start = time.time()
+@dataclass
+class _GalleryFaces:
+    """What was found in a gallery's images, before searching the performer database."""
+    total_images: int
+    # (image id, (height, width), faces with their embeddings but without pixels)
+    images: list[tuple[str, tuple[int, int], list[DetectedFace]]] = dataclass_field(default_factory=list)
+    errors: list[str] = dataclass_field(default_factory=list)
+    incomplete: bool = False
 
+
+async def _detect_gallery_faces(
+    request: GalleryIdentifyRequest, should_stop: Callable[[], bool], on_image: Callable[[int, int], None],
+) -> _GalleryFaces:
+    """Find the faces in all images of a gallery. Needs the models only, not the performer database."""
     base_url = _stash_url.rstrip("/")
     api_key = _stash_api_key
 
@@ -818,113 +882,159 @@ async def _scan_gallery_images(
         raise HTTPException(status_code=404, detail="Gallery not found")
 
     images = gallery_data.get("images", [])
-    if not images:
-        return GalleryIdentifyResponse(
-            gallery_id=request.gallery_id,
-            total_images=0,
-            images_processed=0,
-            faces_detected=0,
-            performers=[],
-        )
+    found = _GalleryFaces(total_images=len(images))
 
-    total_images = len(images)
-    print(f"[identify_gallery] === START gallery_id={request.gallery_id}, {total_images} images ===")
+    def detect(gen, data):
+        """One image, in a worker thread. An error is returned, so it doesn't fail the other images."""
+        if isinstance(data, Exception):
+            return data
+        try:
+            image = load_image(data)
+            faces = [
+                f for f in gen.detect_faces(image, min_confidence=request.min_face_confidence)
+                if f.bbox["w"] >= MIN_GALLERY_FACE_SIZE and f.bbox["h"] >= MIN_GALLERY_FACE_SIZE
+            ]
+            for face in faces:
+                face.image = None  # a view that would keep the whole image in memory
+            return image.shape[:2], faces
+        except Exception as e:  # noqa: BLE001
+            return e
 
-    # Process each image
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        async def fetch(img):
+            try:
+                url = img.get("paths", {}).get("image")
+                if not url:
+                    raise ValueError("no URL")
+                resp = await client.get(url, headers={"ApiKey": api_key} if api_key else {})
+                resp.raise_for_status()
+                return resp.content
+            except Exception as e:  # noqa: BLE001
+                return e
+
+        chunks = [images[i:i + GALLERY_CHUNK_SIZE] for i in range(0, len(images), GALLERY_CHUNK_SIZE)]
+
+        def fetch_chunk(i):
+            """Download ahead, so detection never waits for it. Only decoded in the workers: pixels are large."""
+            return asyncio.gather(*(fetch(img) for img in chunks[i])) if i < len(chunks) else None
+
+        upcoming = fetch_chunk(0)
+        try:
+            for i, chunk in enumerate(chunks):
+                if should_stop() or not await memory_guard.wait(should_stop):
+                    found.incomplete = True
+                    break
+                on_image(i * GALLERY_CHUNK_SIZE, len(images))
+                downloads = await upcoming
+                upcoming = fetch_chunk(i + 1)
+                try:
+                    if not await load_when_memory_allows(_require_models, should_stop):
+                        found.incomplete = True
+                        break
+                    # Per chunk, not just per request: keeps the idle timer from
+                    # unloading the models mid-scan, and reloads them if they were.
+                    with memory_guard.in_use():
+                        await _require_models()
+                        async with _gpu_compute_lock():
+                            # Off the event loop, so the sidecar keeps responding during a long scan
+                            outcomes = await asyncio.to_thread(_detector.map_parallel, detect, downloads)
+                except Exception as e:  # noqa: BLE001
+                    outcomes = [e] * len(chunk)
+                for img, outcome in zip(chunk, outcomes):
+                    if isinstance(outcome, Exception):
+                        # Stash or the face models being unavailable says nothing about
+                        # the image; an unreadable image fails the same way every time.
+                        if isinstance(outcome, (httpx.TransportError, HTTPException)):
+                            found.incomplete = True
+                        found.errors.append(f"Image {img['id']}: {str(outcome)[:100]}")
+                        print(f"[identify_gallery] Error processing image {img['id']}: {outcome}")
+                    else:
+                        found.images.append((img["id"], *outcome))
+        finally:
+            if upcoming:
+                upcoming.cancel()
+    return found
+
+
+def _search_gallery_faces(request: GalleryIdentifyRequest, found: _GalleryFaces) -> list[list[RecognitionResult]]:
+    """Search the performer database for all faces of a gallery at once. Results per image."""
+    config = MatchingConfig(max_results=request.top_k, max_distance=request.max_distance)
+    embeddings = [face.embedding for _, _, faces in found.images for face in faces]
+    local_index = _recognizer.local_performer_index
+    with prefetched_searches(
+        [(_recognizer.index, embeddings), (local_index.index if local_index else None, embeddings)], config.query_k,
+    ):
+        results = []
+        for _, _, faces in found.images:
+            results.append([])
+            for face in faces:
+                embedding = FaceEmbedding(embedding=face.embedding)
+                matches, _, _ = _recognizer.recognize_face_v2(face, config, embedding=embedding)
+                results[-1].append(RecognitionResult(face=face, matches=matches, embedding=embedding))
+        return results
+
+
+async def _match_gallery_faces(
+    request: GalleryIdentifyRequest, found: _GalleryFaces, should_stop: Callable[[], bool],
+) -> GalleryIdentifyResponse:
+    """Identify the faces found by _detect_gallery_faces(). Needs the performer database only."""
+    total_images = found.total_images
     performer_appearances: dict[str, list[dict]] = defaultdict(list)
     performer_info: dict[str, dict] = {}
-    total_faces = 0
-    images_processed = 0
-    errors = []
-    incomplete = False
+    images_processed = len(found.images)
+    total_faces = sum(len(faces) for _, _, faces in found.images)
+    errors, incomplete = found.errors, found.incomplete
 
-    headers = {"ApiKey": api_key} if api_key else {}
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        for i, img in enumerate(images):
-            if should_stop() or not await memory_guard.wait(should_stop):
-                incomplete = True
-                break
-            on_image(i, total_images)
-            img_id = img["id"]
-            img_url = img.get("paths", {}).get("image")
+    all_results = []
+    if total_faces:
+        while _db_update_running():
+            await asyncio.sleep(1)
+        if not await load_when_memory_allows(_require_database, should_stop):
+            return GalleryIdentifyResponse(
+                gallery_id=request.gallery_id, total_images=total_images, images_processed=0, faces_detected=0,
+                performers=[], incomplete=True,
+            )
+        with memory_guard.in_use():
+            await _require_database()
+            all_results = await asyncio.to_thread(_search_gallery_faces, request, found)
 
-            if not img_url:
-                errors.append(f"Image {img_id} has no URL")
-                continue
+    for (img_id, shape, _), results in zip(found.images, all_results or [[]] * images_processed):
+        # Save per-image fingerprint
+        try:
+            save_image_fingerprint(
+                image_id=img_id, gallery_id=request.gallery_id, faces=results, image_shape=shape,
+                db_version=_db_manifest.get("version"),
+            )
+        except Exception as e:
+            print(f"[identify_gallery] Failed to save fingerprint for image {img_id}: {e}")
 
-            try:
-                resp = await client.get(img_url, headers=headers)
-                resp.raise_for_status()
-                image = load_image(resp.content)
+        # Collect per-performer data
+        for result in results:
+            if result.matches:
+                best = result.matches[0]
+                pid = best.stashdb_id
 
-                # Per image, not just per request: keeps the idle timer from
-                # unloading the models mid-scan, and reloads them if they were.
-                with memory_guard.in_use():
-                    await require_db_available()
-                    async with _gpu_compute_lock():
-                        # Off the event loop, so the sidecar keeps responding during a long scan
-                        results = await asyncio.to_thread(
-                            _recognizer.recognize_image,
-                            image,
-                            top_k=request.top_k,
-                            max_distance=request.max_distance,
-                            min_face_confidence=request.min_face_confidence,
-                        )
+                performer_appearances[pid].append({
+                    "image_id": img_id,
+                    "distance": best.combined_score,
+                })
 
-                img_h, img_w = image.shape[:2]
-                total_faces += len(results)
-                images_processed += 1
-
-                # Save per-image fingerprint
-                try:
-                    save_image_fingerprint(
-                        image_id=img_id,
-                        gallery_id=request.gallery_id,
-                        faces=results,
-                        image_shape=(img_h, img_w),
-                        db_version=_db_manifest.get("version"),
-                    )
-                except Exception as e:
-                    print(f"[identify_gallery] Failed to save fingerprint for image {img_id}: {e}")
-
-                # Collect per-performer data
-                for result in results:
-                    if result.matches:
-                        best = result.matches[0]
-                        pid = best.stashdb_id
-
-                        performer_appearances[pid].append({
-                            "image_id": img_id,
-                            "distance": best.combined_score,
-                        })
-
-                        # Keep best info
-                        if pid not in performer_info or best.combined_score < performer_info[pid]["distance"]:
-                            performer_info[pid] = {
-                                "name": best.name,
-                                "distance": best.combined_score,
-                                "country": best.country,
-                                "image_url": best.image_url,
-                                "endpoint": _extract_endpoint(best.universal_id),
-                                "local_performer_id": getattr(best, "local_performer_id", None),
-                                "disambiguation": get_disambiguation(best.universal_id),
-                                "universal_id": best.universal_id,
-                                "source": getattr(best, "source", None),
-                                "catalogue_url": getattr(best, "catalogue_url", None),
-                                "profile_url": getattr(best, "profile_url", None),
-                                "original_name": getattr(best, "original_name", None),
-                            }
-
-                if (i + 1) % 10 == 0:
-                    print(f"[identify_gallery] [{time.time()-t_start:.1f}s] Processed {i+1}/{total_images} images")
-
-            except Exception as e:
-                # Stash or the face models being unavailable says nothing about
-                # the image; an unreadable image fails the same way every time.
-                if isinstance(e, (httpx.TransportError, HTTPException)):
-                    incomplete = True
-                errors.append(f"Image {img_id}: {str(e)[:100]}")
-                print(f"[identify_gallery] Error processing image {img_id}: {e}")
+                # Keep best info
+                if pid not in performer_info or best.combined_score < performer_info[pid]["distance"]:
+                    performer_info[pid] = {
+                        "name": best.name,
+                        "distance": best.combined_score,
+                        "country": best.country,
+                        "image_url": best.image_url,
+                        "endpoint": _extract_endpoint(best.universal_id),
+                        "local_performer_id": getattr(best, "local_performer_id", None),
+                        "disambiguation": get_disambiguation(best.universal_id),
+                        "universal_id": best.universal_id,
+                        "source": getattr(best, "source", None),
+                        "catalogue_url": getattr(best, "catalogue_url", None),
+                        "profile_url": getattr(best, "profile_url", None),
+                        "original_name": getattr(best, "original_name", None),
+                    }
 
     # Aggregate results
     performers = []
@@ -964,7 +1074,7 @@ async def _scan_gallery_images(
     performers.sort(key=lambda p: (-p.image_count, p.best_distance))
 
     top_names = [p.name for p in performers[:3]]
-    print(f"[identify_gallery] [{time.time()-t_start:.1f}s] === DONE === "
+    print(f"[identify_gallery] === DONE gallery_id={request.gallery_id} === "
           f"{images_processed}/{total_images} images, {total_faces} faces, "
           f"{len(performers)} performers: {', '.join(top_names)}")
 
@@ -975,7 +1085,7 @@ async def _scan_gallery_images(
         faces_detected=total_faces,
         performers=performers,
         errors=errors[:10],
-        incomplete=incomplete or images_processed == 0,
+        incomplete=incomplete or (total_images > 0 and images_processed == 0),
     )
 
 

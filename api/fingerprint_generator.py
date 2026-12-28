@@ -779,7 +779,7 @@ class SceneFingerprintGenerator:
         overlapping for just one scene) -- see generate_all() for the
         batched bulk path this doesn't cover.
         See _identify_scene for the retry wrapper around this."""
-        from identification_router import _identify_scene_impl, require_db_available
+        from identification_router import _identify_scene_impl, load_when_memory_allows, require_db_available
 
         request = self._build_identify_request(scene_id, start_offset_pct, end_offset_pct)
         try:
@@ -787,7 +787,7 @@ class SceneFingerprintGenerator:
             # calling _identify_scene_impl directly bypasses the FastAPI
             # Depends() that normally re-touches the idle-unload timer on
             # every request, so this must be re-checked on every call.
-            await memory_guard.wait()
+            await load_when_memory_allows(require_db_available)
             with memory_guard.in_use():
                 await require_db_available()
                 response = await _identify_scene_impl(request)
