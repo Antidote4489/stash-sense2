@@ -1,5 +1,8 @@
 ## 2026-12-28
 
+### 0.45.0 (plugin)
+- Feature: a button in Stash's top bar opens the Stash Sense 2 page.
+
 ### 0.53.0 (sidecar)
 - Feature: face recognition pauses and unloads its models while less than 5% of RAM is free, and continues once
   memory recovers. Change the limit with the new `MIN_FREE_MEMORY_PERCENT` environment variable (0 turns it off).

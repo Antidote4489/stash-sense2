@@ -23,7 +23,7 @@
   // change this constant to match.
   const PLUGIN_ID = 'stash-sense2';
   const PLUGIN_NAME = 'Stash Sense 2';
-  const PLUGIN_VERSION = '0.44.0';
+  const PLUGIN_VERSION = '0.45.0';
 
   // Where each half of this project actually ships from on GitHub -- NOT
   // the same repo for both, despite both living in this one monorepo's
@@ -1017,6 +1017,26 @@
     }
     setRoute(route, 'forward');
   }
+
+  // ==================== Top bar button ====================
+
+  // Next to Stash's own Stats/Settings icons. Stash renders these twice (wide
+  // and collapsed top bar), so patching covers both.
+  window.PluginApi?.patch.before('MainNavBar.UtilityItems', ({ children }) => {
+    const { React, libraries: { ReactRouterDOM, Bootstrap } } = window.PluginApi;
+    const h = React.createElement;
+    return [{
+      children: h(React.Fragment, null,
+        h(ReactRouterDOM.NavLink, {
+          className: 'nav-utility',
+          to: `/plugins/${PLUGIN_ID}`,
+          // The page swaps its own content, so following the link again would only reset the URL
+          onClick: (e) => { if (getRoute().type === 'plugin') e.preventDefault(); },
+        }, h(Bootstrap.Button, { className: 'minimal d-flex align-items-center h-100', title: PLUGIN_NAME },
+          h('img', { src: LOGO_SVG_URL, alt: PLUGIN_NAME, className: 'ss-nav-logo' }))),
+        children),
+    }];
+  });
 
   // ==================== SPA Navigation ====================
 
