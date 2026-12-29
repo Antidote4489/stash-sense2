@@ -6876,19 +6876,18 @@
       enabled.forEach(b => { b.disabled = false; });
     };
 
-    // Undecided performers remain -> stay here with fresh data; otherwise the
-    // gallery has left the Pending tab, so go back to the list.
-    const afterChange = async (btn, status, doneText) => {
+    // Undecided performers remain -> stay here, without asking the sidecar for
+    // what is already known; otherwise the gallery has left the Pending tab,
+    // so go back to the list.
+    const afterChange = (btn, status, doneText) => {
       if (status !== 'pending') {
         showSuccessAndReturn(btn, doneText, rec.id);
         return true;
       }
       const keepTags = wantsTags();
-      const fresh = await RecommendationsAPI.getOne(rec.id);
       const cached = currentState.listCache?.recommendations.find(r => r.id === rec.id);
-      if (cached) cached.details = fresh.details;
-      if (currentState.selectedRec?.id === rec.id) currentState.selectedRec = fresh;
-      renderGalleryFaceMatchDetail(container, fresh, keepTags);
+      if (cached) cached.details = d;
+      renderGalleryFaceMatchDetail(container, rec, keepTags);
       return true;
     };
 
@@ -6903,6 +6902,10 @@
       }
       if (result.success === false) throw new Error(result.detail || 'The performers could not be added.');
       showToast(`Added ${chosen.map(c => c.name).join(', ')}`, 'success');
+      chosen.forEach(c => {
+        c.status = 'accepted';
+        c.local_performer_id = result.local_performer_ids?.[c.key] || c.local_performer_id;
+      });
       return afterChange(btn, result.status, 'Added!');
     });
 
@@ -6915,6 +6918,7 @@
       const dismissing = c.status === 'pending';
       btn.addEventListener('click', () => run(btn, dismissing ? 'Dismissing...' : 'Undismissing...', async () => {
         const result = await RecommendationsAPI.setGalleryCandidateDismissed(rec.id, c.key, dismissing);
+        c.status = dismissing ? 'dismissed' : 'pending';
         return afterChange(btn, result.status, 'Dismissed!');
       }));
     });

@@ -116,3 +116,36 @@ class TestRateLimiter:
         limiter.update_rate(10.0)
         assert limiter.min_interval == 0.1
         assert limiter.requests_per_second == 10.0
+
+
+def test_only_requests_with_a_waiting_user_skip_the_limit(monkeypatch):
+    from unittest.mock import AsyncMock
+    from fastapi import Depends, FastAPI
+    from fastapi.testclient import TestClient
+    import stash_client_unified
+    from rate_limiter import user_is_waiting
+
+    limited = []
+
+    async def get_instance():
+        limited.append(True)
+        return RateLimiter(requests_per_second=1000)
+
+    monkeypatch.setattr(stash_client_unified.RateLimiter, "get_instance", get_instance)
+    client = stash_client_unified.StashClientUnified("http://stash")
+    client._do_request = AsyncMock(return_value={})
+    app = FastAPI()
+
+    @app.get("/click", dependencies=[Depends(user_is_waiting)])
+    async def click():
+        await client._execute("query")
+
+    @app.get("/other")
+    async def other():
+        await client._execute("query")
+
+    with TestClient(app) as http:
+        http.get("/click")
+        assert not limited
+        http.get("/other")  # and it doesn't leak into later requests
+        assert limited

@@ -194,7 +194,9 @@ async def test_accept_one_then_create_the_other(db, pending):
     # The gallery has a performer now, but the undecided one must survive the next scan
     await _scan(db, [], {})
     with patch.object(rr, "_create_performer_from_stashbox", AsyncMock(return_value={"id": "8"})):
-        assert (await _accept(rec_id, 2))["status"] == "resolved"
+        result = await _accept(rec_id, 2)
+    assert result["status"] == "resolved"
+    assert result["local_performer_ids"] == {"stashdb.org:uuid2": "8"}
     stash.add_performers_to_gallery.assert_awaited_with("1", ["8"])
     assert db.get_recommendation(rec_id).status == "resolved"
 

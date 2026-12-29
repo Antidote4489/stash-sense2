@@ -33,7 +33,7 @@ import logging
 import math
 import threading
 import warnings
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 import cv2
 import numpy as np
 from PIL import Image
@@ -534,9 +534,23 @@ class FaceEmbeddingGenerator:
         return [FaceEmbedding(embedding=f.embedding) for f in faces]
 
 
-def load_image(data: bytes) -> np.ndarray:
-    """Load image data into numpy array."""
+# For load_image(max_side=...). Detection shrinks every image to 640 pixels anyway, so
+# the smallest face it can find is still ~60 pixels wide at this size.
+SCAN_MAX_SIDE = 4096
+_LARGE_IMAGE_PIXELS = 40_000_000
+_large_image_lock = threading.Lock()
+
+
+def load_image(data: bytes, max_side: Optional[int] = None) -> np.ndarray:
+    """Load image data into numpy array. With max_side, larger images are shrunk to it (face
+    boxes then refer to the shrunk image). Measured with 151 megapixels: 1450 -> 280MB for a JPEG,
+    and correcting a tilted face, which copies the whole image, took 2.3GB more."""
     image = Image.open(io.BytesIO(data))
+    if max_side and max(image.size) > max_side:
+        # Decoding can still need 5 bytes per original pixel (PNG), so only one large image at a time
+        with _large_image_lock if image.width * image.height > _LARGE_IMAGE_PIXELS else nullcontext():
+            image.draft("RGB", (max_side, max_side))  # JPEG only: decodes at a fraction of the size
+            image.thumbnail((max_side, max_side))
     if image.mode != "RGB":
         image = image.convert("RGB")
     return np.array(image)

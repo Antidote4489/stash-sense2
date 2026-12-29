@@ -1,5 +1,14 @@
 ## 2026-12-29
 
+### 0.54.2 (sidecar)
+- Fix: gallery scans of very large images (100+ megapixels) could use several GB of memory and crash the container.
+- Improvement: accepting or opening a match no longer waits for the Stash rate limit, and creating a performer is
+  faster in large libraries.
+- Fix: the sidecar no longer stalls while a gallery scan saves its results.
+
+### 0.45.2 (plugin)
+- Improvement: accepting or dismissing a performer of a gallery updates the page at once instead of reloading it.
+
 ### 0.54.1 (sidecar)
 - Fix: gallery scans log their start and progress again, and when the background task starts identifying the found faces.
 - Improvement: successful status polling (health, gallery scans, recommendation counts) is only logged at debug level.

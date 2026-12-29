@@ -9,7 +9,7 @@ from dataclasses import replace
 import json
 import logging
 from typing import Any, Optional
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 import face_config
 from recommendations_db import Recommendation, RecommendationsDB
 from performer_disambiguation import get_disambiguation
+from rate_limiter import user_is_waiting
 from stash_client_unified import StashClientUnified
 from analyzers import DuplicatePerformerAnalyzer, DuplicateSceneFilesAnalyzer, DuplicateScenesAnalyzer, UpstreamPerformerAnalyzer, UpstreamTagAnalyzer, UpstreamStudioAnalyzer, UpstreamSceneAnalyzer
 from analyzers.scene_fingerprint_match import SceneFingerprintMatchAnalyzer
@@ -265,51 +266,30 @@ def mark_sprite_cache_checked(scene_id: int) -> None:
     rec_db.mark_sprite_cache_checked(scene_id)
 
 
-def save_image_fingerprint(
-    image_id: str,
-    gallery_id: Optional[str],
-    faces: list,
-    image_shape: tuple[int, int],
-    db_version: Optional[str] = None,
-) -> tuple[Optional[int], Optional[str]]:
-    """Save image identification results as a fingerprint."""
+def save_image_fingerprints(
+    gallery_id: Optional[str], images: list[tuple[str, tuple[int, int], list]], db_version: Optional[str] = None,
+) -> None:
+    """Save the best match of every face. images: (image id, (height, width), recognition results).
+    Writes to disk; call it in a thread if there are many. Never raises: the results are still useful."""
     if rec_db is None:
-        return None, "Recommendations database not initialized"
-
+        return
     try:
-        img_h, img_w = image_shape
-
-        fp_id = rec_db.create_image_fingerprint(
-            stash_image_id=image_id,
-            gallery_id=gallery_id,
-            faces_detected=len(faces),
-            db_version=db_version,
-        )
-
-        # Clear old face data
-        rec_db.delete_image_fingerprint_faces(image_id)
-
-        # Save each detected face's best match
-        for result in faces:
-            if result.matches:
-                best = result.matches[0]
-                bbox = result.face.bbox  # dict with x, y, w, h in pixels
-                rec_db.add_image_fingerprint_face(
-                    stash_image_id=image_id,
-                    performer_id=best.stashdb_id,
-                    confidence=max(0.0, min(1.0, 1.0 - best.combined_score)),
-                    distance=best.combined_score,
-                    bbox_x=bbox["x"] / img_w if img_w > 0 else 0,
-                    bbox_y=bbox["y"] / img_h if img_h > 0 else 0,
-                    bbox_w=bbox["w"] / img_w if img_w > 0 else 0,
-                    bbox_h=bbox["h"] / img_h if img_h > 0 else 0,
-                )
-
-        return fp_id, None
+        rows = []
+        for image_id, (img_h, img_w), results in images:
+            faces = []
+            for result in results:
+                if result.matches:
+                    best = result.matches[0]
+                    bbox = result.face.bbox  # dict with x, y, w, h in pixels
+                    faces.append((
+                        best.stashdb_id, max(0.0, min(1.0, 1.0 - best.combined_score)), best.combined_score,
+                        bbox["x"] / img_w if img_w else 0, bbox["y"] / img_h if img_h else 0,
+                        bbox["w"] / img_w if img_w else 0, bbox["h"] / img_h if img_h else 0,
+                    ))
+            rows.append((image_id, len(results), faces))
+        rec_db.save_image_fingerprints(gallery_id, db_version, rows)
     except Exception as e:
-        error_msg = str(e)
-        logger.error("save_image_fingerprint failed: %s", error_msg, exc_info=True)
-        return None, error_msg
+        logger.error("Saving image fingerprints failed: %s", e, exc_info=True)
 
 
 # ==================== Pydantic Models ====================
@@ -1398,7 +1378,7 @@ async def get_recommendation_counts():
     return RecommendationCountsResponse(counts=counts, total_pending=total_pending)
 
 
-@router.get("/{rec_id}", response_model=RecommendationResponse)
+@router.get("/{rec_id}", response_model=RecommendationResponse, dependencies=[Depends(user_is_waiting)])
 async def get_recommendation(rec_id: int):
     """Get a single recommendation."""
     db = get_rec_db()
@@ -3484,7 +3464,7 @@ async def _check_performer_identity(
     # no ambiguity.
     if not any(_performer_matches_name_or_alias(match, performer_name) for match in local_matches):
         try:
-            all_performers = await stash.get_all_performers()
+            all_performers = await stash.get_all_performers(counts=False)
             local_matches = [*local_matches, *all_performers]
         except Exception:
             pass
@@ -4751,7 +4731,7 @@ async def _resolve_scene_face_match_performer_id(stash, rec: Recommendation, sel
     return str(performer["id"])
 
 
-@router.post("/actions/accept-scene-face-matches")
+@router.post("/actions/accept-scene-face-matches", dependencies=[Depends(user_is_waiting)])
 async def accept_scene_face_matches(request: AcceptSceneFaceMatchesRequest):
     """Accept one or more identified performers for a scene: adds them to
     the scene, resolves the selected recommendations, and dismisses the
@@ -5010,7 +4990,7 @@ def _close_gallery_face_match_if_decided(db: RecommendationsDB, rec: Recommendat
     return "dismissed"
 
 
-@router.post("/actions/accept-gallery-face-matches")
+@router.post("/actions/accept-gallery-face-matches", dependencies=[Depends(user_is_waiting)])
 async def accept_gallery_face_matches(request: AcceptGalleryFaceMatchesRequest):
     """Add identified performers to a gallery (and optionally to the images
     they were found in), creating the ones not in the library yet. Any
@@ -5065,10 +5045,14 @@ async def accept_gallery_face_matches(request: AcceptGalleryFaceMatchesRequest):
                 [i for i in candidate["image_ids"] if i in existing_images], [performer_id],
             )
 
-    for candidate, _ in accepted:
+    for candidate, performer_id in accepted:
         candidate["status"] = "accepted"
+        candidate["local_performer_id"] = performer_id
     db.update_recommendation_details(rec.id, rec.details)
-    return {"success": True, "status": _close_gallery_face_match_if_decided(db, rec)}
+    return {
+        "success": True, "status": _close_gallery_face_match_if_decided(db, rec),
+        "local_performer_ids": {candidate["key"]: performer_id for candidate, performer_id in accepted},
+    }
 
 
 @router.post("/actions/set-gallery-candidate-dismissed")

@@ -24,7 +24,7 @@ from pydantic import BaseModel, Field
 import face_config
 import memory_guard
 from recognizer import DETECTION_POOL_SIZE, FaceRecognizer, PerformerMatch, RecognitionResult
-from embeddings import load_image, DetectedFace, FaceEmbedding, gpu_compute_lock
+from embeddings import SCAN_MAX_SIDE, load_image, DetectedFace, FaceEmbedding, gpu_compute_lock
 from frame_extractor import (
     ExtractionResult,
     FrameExtractionConfig,
@@ -46,7 +46,7 @@ from sprite_parser import fetch_sprite_from_stash
 from recommendations_router import (
     get_rec_db,
     save_scene_fingerprint,
-    save_image_fingerprint,
+    save_image_fingerprints,
     get_scene_signal_cache,
     is_scene_cache_compatible,
     save_scene_signal_cache,
@@ -589,6 +589,7 @@ async def identify_image(request: ImageIdentifyRequest, _=Depends(_models_for_re
     """
     Identify performers in a Stash image by image ID.
     Fetches the image from Stash, runs face recognition, and stores fingerprint.
+    Images above SCAN_MAX_SIDE pixels are shrunk to it first; face boxes then refer to the shrunk image.
     """
     base_url = _stash_url.rstrip("/")
     api_key = _stash_api_key
@@ -614,7 +615,7 @@ async def identify_image(request: ImageIdentifyRequest, _=Depends(_models_for_re
             headers = {"ApiKey": api_key} if api_key else {}
             response = await client.get(image_url, headers=headers)
             response.raise_for_status()
-            image = load_image(response.content)
+            image = await asyncio.to_thread(load_image, response.content, SCAN_MAX_SIDE)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Failed to fetch image: {e}")
 
@@ -652,16 +653,7 @@ async def identify_image(request: ImageIdentifyRequest, _=Depends(_models_for_re
         faces.append(FaceResult(box=face_box, matches=matches))
 
     # Save fingerprint
-    try:
-        save_image_fingerprint(
-            image_id=request.image_id,
-            gallery_id=None,
-            faces=results,
-            image_shape=(img_h, img_w),
-            db_version=_db_manifest.get("version"),
-        )
-    except Exception as e:
-        print(f"[identify_image] Failed to save fingerprint: {e}")
+    save_image_fingerprints(None, [(request.image_id, (img_h, img_w), results)], _db_manifest.get("version"))
 
     return IdentifyResponse(faces=faces, face_count=len(faces))
 
@@ -698,6 +690,7 @@ _gallery_scans: dict[str, _GalleryScan] = {}
 _SCAN_WAIT_INTERVAL = 1.0
 
 MIN_GALLERY_FACE_SIZE = 40  # pixels
+_MAX_READ_AHEAD_BYTES = 100 * 1024 ** 2
 GALLERY_CHUNK_SIZE = 2 * DETECTION_POOL_SIZE  # images per map_parallel() call; live requests wait for one at most
 
 
@@ -891,7 +884,7 @@ async def _detect_gallery_faces(
         if isinstance(data, Exception):
             return data
         try:
-            image = load_image(data)
+            image = load_image(data, SCAN_MAX_SIDE)
             faces = [
                 f for f in gen.detect_faces(image, min_confidence=request.min_face_confidence)
                 if f.bbox["w"] >= MIN_GALLERY_FACE_SIZE and f.bbox["h"] >= MIN_GALLERY_FACE_SIZE
@@ -931,8 +924,10 @@ async def _detect_gallery_faces(
                     next_log = time.monotonic() + 10
                     print(f"[identify_gallery] [{time.monotonic() - t_start:.1f}s] gallery_id={request.gallery_id}: "
                           f"searched {i * GALLERY_CHUNK_SIZE}/{len(images)} images for faces")
-                downloads = await upcoming
-                upcoming = fetch_chunk(i + 1)
+                downloads = await (upcoming or fetch_chunk(i))
+                # Very large files are not kept twice
+                size = sum(len(data) for data in downloads if isinstance(data, bytes))
+                upcoming = fetch_chunk(i + 1) if size < _MAX_READ_AHEAD_BYTES else None
                 try:
                     if not await load_when_memory_allows(_require_models, should_stop):
                         found.incomplete = True
@@ -1004,16 +999,15 @@ async def _match_gallery_faces(
             await _require_database()
             all_results = await asyncio.to_thread(_search_gallery_faces, request, found)
 
-    for (img_id, shape, _), results in zip(found.images, all_results or [[]] * images_processed):
-        # Save per-image fingerprint
-        try:
-            save_image_fingerprint(
-                image_id=img_id, gallery_id=request.gallery_id, faces=results, image_shape=shape,
-                db_version=_db_manifest.get("version"),
-            )
-        except Exception as e:
-            print(f"[identify_gallery] Failed to save fingerprint for image {img_id}: {e}")
+    all_results = all_results or [[]] * images_processed
+    # Off the event loop: at the end of a round this happens for thousands of images
+    await asyncio.to_thread(
+        save_image_fingerprints, request.gallery_id,
+        [(img_id, shape, results) for (img_id, shape, _), results in zip(found.images, all_results)],
+        _db_manifest.get("version"),
+    )
 
+    for (img_id, _, _), results in zip(found.images, all_results):
         # Collect per-performer data
         for result in results:
             if result.matches:

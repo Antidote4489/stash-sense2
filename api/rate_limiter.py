@@ -16,6 +16,7 @@ Usage:
 """
 
 import asyncio
+import contextvars
 import os
 import time
 from dataclasses import dataclass, field
@@ -25,6 +26,19 @@ from typing import Optional
 import logging
 
 logger = logging.getLogger(__name__)
+
+
+_user_is_waiting: contextvars.ContextVar[bool] = contextvars.ContextVar("user_is_waiting", default=False)
+
+
+async def user_is_waiting() -> None:
+    """FastAPI dependency for endpoints behind a single click: their Stash calls skip the rate
+    limit, which is meant for background work. They run one after the other anyway."""
+    _user_is_waiting.set(True)  # only affects this request's own task
+
+
+def skips_rate_limit() -> bool:
+    return _user_is_waiting.get()
 
 
 class Priority(IntEnum):

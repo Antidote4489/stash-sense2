@@ -77,8 +77,8 @@ def scan():
 
     with patch.object(resource_manager, "get_resource_manager", return_value=mgr), \
          patch.object(router.httpx, "AsyncClient", fake_http), \
-         patch.object(router, "load_image", lambda data: np.full((80, 80, 3), data, np.uint8)), \
-         patch.object(router, "save_image_fingerprint"), \
+         patch.object(router, "load_image", lambda data, max_side: np.full((80, 80, 3), data, np.uint8)), \
+         patch.object(router, "save_image_fingerprints"), \
          patch.object(router, "get_rec_db"), \
          patch.object(router, "GALLERY_CHUNK_SIZE", 2), \
          patch.object(router, "_recognizer", None), \

@@ -3078,6 +3078,37 @@ class RecommendationsDB:
                 (gallery_id, json.dumps(result)),
             )
 
+    def save_image_fingerprints(
+        self, gallery_id: Optional[str], db_version: Optional[str], images: list[tuple[str, int, list[tuple]]],
+    ) -> None:
+        """Store the results of many images in one transaction, replacing earlier ones.
+        images: (image id, faces detected, [(performer_id, confidence, distance, x, y, w, h), ...])"""
+        with self._connection() as conn:
+            conn.executemany(
+                """
+                INSERT INTO image_fingerprints (stash_image_id, gallery_id, faces_detected, db_version)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(stash_image_id) DO UPDATE SET
+                    gallery_id = COALESCE(excluded.gallery_id, gallery_id),
+                    faces_detected = excluded.faces_detected,
+                    db_version = excluded.db_version,
+                    updated_at = datetime('now')
+                """,
+                [(image_id, gallery_id, count, db_version) for image_id, count, _ in images],
+            )
+            conn.executemany(
+                "DELETE FROM image_fingerprint_faces WHERE stash_image_id = ?", [(image_id,) for image_id, _, _ in images],
+            )
+            # REPLACE: the same performer can be found twice in an image, the last one counts
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO image_fingerprint_faces (
+                    stash_image_id, performer_id, confidence, distance, bbox_x, bbox_y, bbox_w, bbox_h
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [(image_id, *face) for image_id, _, faces in images for face in faces],
+            )
+
     def get_gallery_result(self, gallery_id: str) -> tuple[Optional[dict], Optional[str]]:
         """Latest identification result of a gallery and when it finished (UTC)."""
         with self._connection() as conn:

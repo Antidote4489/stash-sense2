@@ -67,6 +67,21 @@ class TestLoadImage:
         arr_rgba = load_image(self._png_bytes(mode="RGBA", size=(4, 4)))
         assert arr_rgba.shape == (4, 4, 3)
 
+    def test_max_side_shrinks_only_larger_images(self):
+        data = self._png_bytes(size=(80, 60))
+        assert load_image(data).shape == (60, 80, 3)
+        assert load_image(data, max_side=80).shape == (60, 80, 3)
+        assert load_image(data, max_side=40).shape == (30, 40, 3)
+
+    def test_large_jpeg_is_not_decoded_at_full_size(self, monkeypatch):
+        buf = io.BytesIO()
+        Image.new("RGB", (800, 600)).save(buf, format="JPEG")
+        decoded = []
+        thumbnail = Image.Image.thumbnail
+        monkeypatch.setattr(Image.Image, "thumbnail", lambda im, size: (decoded.append(im.size), thumbnail(im, size)))
+        assert load_image(buf.getvalue(), max_side=100).shape == (75, 100, 3)
+        assert decoded == [(200, 150)]  # at a quarter of the size, the closest step above
+
     def test_load_image_from_path(self, tmp_path):
         path = tmp_path / "test.png"
         Image.new("RGB", (5, 5)).save(path)

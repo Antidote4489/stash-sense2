@@ -15,7 +15,7 @@ import json
 import logging
 from typing import Optional
 
-from rate_limiter import RateLimiter, Priority
+from rate_limiter import RateLimiter, Priority, skips_rate_limit
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +74,7 @@ class StashClientUnified:
             payload["variables"] = variables
 
         # Apply rate limiting unless skipped
-        if not skip_rate_limit:
+        if not (skip_rate_limit or skips_rate_limit()):
             limiter = await RateLimiter.get_instance()
             async with limiter.acquire(priority):
                 return await self._do_request(payload)
@@ -120,8 +120,9 @@ class StashClientUnified:
 
     # ==================== Performers ====================
 
-    async def get_all_performers(self) -> list[dict]:
-        """Fetch all performers with stash_ids."""
+    async def get_all_performers(self, counts: bool = True) -> list[dict]:
+        """Fetch all performers with stash_ids. The scene/image/gallery counts cost Stash
+        several queries per performer; leave them out if not needed."""
         query = """
         query AllPerformersWithStashIDs {
           findPerformers(filter: { per_page: -1 }) {
@@ -134,9 +135,7 @@ class StashClientUnified:
               favorite
               gender
               country
-              scene_count
-              image_count
-              gallery_count
+              COUNTS
               image_path
               urls
               stash_ids {
@@ -146,7 +145,7 @@ class StashClientUnified:
             }
           }
         }
-        """
+        """.replace("COUNTS", "scene_count image_count gallery_count" if counts else "")
         data = await self._execute(query)
         return data["findPerformers"]["performers"]
 

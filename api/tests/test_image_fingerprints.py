@@ -468,3 +468,25 @@ class TestImageFingerprintMigration:
         assert "idx_image_fp_gallery" in index_names
         assert "idx_image_fp_faces_image" in index_names
         assert "idx_image_fp_faces_performer" in index_names
+
+
+def test_saving_many_images_at_once_replaces_earlier_results(tmp_path, monkeypatch):
+    import recommendations_router as rr
+    from types import SimpleNamespace as NS
+    from recommendations_db import RecommendationsDB
+
+    db = RecommendationsDB(str(tmp_path / "test.db"))
+    monkeypatch.setattr(rr, "rec_db", db)
+
+    def face(performer, distance=0.2):
+        return NS(matches=[NS(stashdb_id=performer, combined_score=distance)], face=NS(bbox=dict(x=10, y=20, w=30, h=40)))
+
+    unknown = NS(matches=[], face=None)
+    rr.save_image_fingerprints("g", [("1", (200, 100), [face("a"), unknown]), ("2", (200, 100), [])], "v1")
+    rr.save_image_fingerprints("g", [("1", (200, 100), [face("b", 0.3), face("b", 0.4)])], "v2")
+
+    assert db.get_image_fingerprint("1")["faces_detected"] == 2
+    assert db.get_image_fingerprint("1")["db_version"] == "v2"
+    assert db.get_image_fingerprint("2")["faces_detected"] == 0
+    (row,) = db.get_image_fingerprint_faces("1")
+    assert (row["performer_id"], row["distance"], row["bbox_x"], row["bbox_h"]) == ("b", 0.4, 0.1, 0.2)
