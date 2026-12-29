@@ -6,6 +6,9 @@
   faster in large libraries.
 - Fix: the sidecar no longer stalls while a gallery scan saves its results.
 
+### 0.45.3 (plugin)
+- Fix: the settings page claimed that no database was downloaded when only the check for updates had failed.
+
 ### 0.45.2 (plugin)
 - Improvement: accepting or dismissing a performer of a gallery updates the page at once instead of reloading it.
 

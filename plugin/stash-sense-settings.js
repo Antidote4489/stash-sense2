@@ -534,7 +534,9 @@
 
       // No database downloaded yet (fresh install) vs. a newer one available --
       // both cases need the same trigger, just different button copy.
-      const noDatabase = !updateInfo || !updateInfo.current_version;
+      // The update check fails while GitHub limits our requests, which says
+      // nothing about the database, so its own info counts too.
+      const noDatabase = !updateInfo?.current_version && !dbInfo?.performer_count;
       const updateAvailable = updateInfo && updateInfo.update_available;
       const dbUpdateActive = dbUpdateStatus
         && !['idle', 'complete', 'failed'].includes(dbUpdateStatus.status);
