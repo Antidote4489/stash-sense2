@@ -47,6 +47,7 @@ from stashbox_utils import _get_stashbox_client, _extract_endpoint
 from performer_disambiguation import get_disambiguation
 from sprite_parser import fetch_sprite_from_stash
 from analyzers.gallery_face_match import candidate_from_result, refresh_pending
+from performer_links import person_ids
 from performer_links_router import view_candidates
 from recommendations_router import (
     dismiss_in_gallery,
@@ -786,7 +787,7 @@ async def _performers_to_show(db, gallery_id: str, performers: list[dict]) -> li
     candidates = []
     for p in performers:
         c = candidate_from_result(p)
-        candidates.append({**p, **c, "status": "dismissed" if c["key"] in dismissed else "pending"})
+        candidates.append({**p, **c, "status": "pending" if dismissed.isdisjoint(person_ids(c)) else "dismissed"})
     combined = await view_candidates(db, candidates)
     return [
         {**c, "performer_id": c["stashdb_id"], "linked_universal_ids": c["linked_universal_ids"] or []} for c in combined
@@ -1160,8 +1161,8 @@ async def _match_gallery_faces(
             records.setdefault(match.universal_id, match)
         shown = _pick_priority_match(list(records.values()), endpoint_domains) if len(records) > 1 else matches[0]
         shown = records[shown.universal_id]
-        linked = [u for uid, m in records.items() for u in (
-            uid, *(getattr(m, "linked_universal_ids", None) or []), *link_index.get(uid, []))]
+        known = [u for uid, m in records.items() for u in (uid, *(getattr(m, "linked_universal_ids", None) or []))]
+        linked = [*known, *(u for uid in known for u in link_index.get(uid, []))]
 
         performers.append(GalleryPerformerResult(
             performer_id=shown.stashdb_id,

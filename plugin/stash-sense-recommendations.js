@@ -7905,6 +7905,19 @@
   // that Back handler's comment) rather than just refreshing card counts.
   async function refreshCounts() {
     invalidateListCache();
+    if (SS.PerformerMerge.changed) {
+      // A connection was removed in the other tab: the open gallery still shows the matches as one
+      SS.PerformerMerge.changed = false;
+      const open = currentState.view === 'detail' && currentState.selectedRec;
+      const container = document.querySelector('#ss-recommendations .ss-sfm-persons')?.parentElement;
+      if (open?.type === 'gallery_face_match' && container) {
+        RecommendationsAPI.getOne(open.id).then((fresh) => {
+          if (currentState.view !== 'detail' || currentState.selectedRec?.id !== open.id) return;
+          currentState.selectedRec = fresh;
+          renderGalleryFaceMatchDetail(container, fresh, !!container.querySelector('#ss-gfm-tag-images')?.checked);
+        }).catch(e => showToast(`Could not update the gallery: ${e.message}`, 'error', 6000));
+      }
+    }
     try {
       const countsResult = await RecommendationsAPI.getCounts();
       if (!countsResult) return;

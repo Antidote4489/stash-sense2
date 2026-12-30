@@ -449,12 +449,17 @@
         const card = trigger.closest('.ss-match');
         if (!modal || !actions || !card) return false;
         const others = Array.from(modal.querySelectorAll('.ss-actions .ss-btn-add, .ss-actions .ss-btn-create'))
-          .filter((b) => b.closest('.ss-actions') !== actions);
+          .filter((b) => b.closest('.ss-actions') !== actions && !b.closest('.ss-person-dismissed'));
         if (!others.length) return false;
 
         const isAlt = actions.classList.contains('ss-alt-match-actions');
         const onWhat = trigger.dataset.galleryId ? 'gallery' : (trigger.dataset.imageId ? 'image' : 'scene');
         actions.innerHTML = `<span class="ss-local-status ss-already-tagged">${isAlt ? 'Already tagged' : `Already tagged on ${onWhat}`}</span>`;
+        if (onWhat === 'gallery') {
+          card.querySelectorAll('.ss-match-buttons, .ss-photo-hint, .ss-face-choice label').forEach(el => el.remove());
+          delete card.closest('.ss-person').dataset.mergeKey;
+          modal._updateGalleryButtons?.();
+        }
         // The "Add as..." search panel sits next to the actions, not inside them.
         modal.querySelectorAll('.ss-search-panel').forEach((panel) => {
           if (panel._triggerBtn === trigger || !panel._triggerBtn?.isConnected) this._cleanupSearchPanel(panel);
@@ -989,14 +994,13 @@
         if (match.local_performer_id) {
           // A local-library match's disambiguation lives in Stash, not in the
           // sidecar's database -- fetch it so the match shows it like any other.
-          if (!match.disambiguation) {
-            try {
-              match.disambiguation = (await SS.getPerformer(match.local_performer_id))?.disambiguation || null;
-            } catch (e) {
-              match.disambiguation = null;
-            }
+          // A merged match has the name of its main record instead.
+          let performer = null;
+          if (!match.disambiguation || match.merged?.length) {
+            performer = await SS.getPerformer(match.local_performer_id).catch(() => null);
+            match.disambiguation = performer?.disambiguation || match.disambiguation || null;
           }
-          return { id: match.local_performer_id, name: match.name, disambiguation: match.disambiguation };
+          return { id: match.local_performer_id, name: performer?.name || match.name, disambiguation: match.disambiguation };
         }
         if (match.source) {
           // Catalogue match: match.stashdb_id is the internal database id, not a stash_ids-linkable uuid, and there
@@ -1217,10 +1221,12 @@
         // garbage. Omit the checkbox entirely rather than show a control
         // that does the wrong thing.
         const isCatalogue = !!triggerBtn.dataset.source;
+        // Connecting a merged match links all of its ids, after checking that it is the same person on StashDB
+        const isMerged = !!triggerBtn.dataset.mergedKey;
 
         panel.innerHTML = `
           <input type="text" class="ss-search-input" placeholder="Search performers in library..." />
-          ${isCatalogue ? '' : `
+          ${isCatalogue || isMerged ? '' : `
           <label class="ss-update-meta-label">
             <input type="checkbox" class="ss-update-meta-checkbox" checked />
             Link StashBox ID to performer
@@ -1256,7 +1262,7 @@
           try {
             const stashIds = updateMeta ? [{ endpoint: graphqlUrl, stash_id: stashdbId }] : [];
             const settings = await SS.getSettings();
-            const linkResult = await SS.runPluginOperation('link_performer_stashbox', {
+            const linkResult = isMerged ? {} : await SS.runPluginOperation('link_performer_stashbox', {
               // Omitted (not just empty) when staged -- see the
               // "Add to Stash + Scene" handler above for why.
               ...(staged ? {} : (sceneId ? { scene_id: sceneId } : { image_id: imageId })),
@@ -1273,7 +1279,7 @@
             // Gallery results set the performer themselves (the sidecar's link
             // endpoint only knows scenes and images) -- see renderGalleryResults.
             const success = triggerBtn._onLinked
-              ? await triggerBtn._onLinked(performerId, performerName, updateMeta ? stashdbId : undefined)
+              ? await triggerBtn._onLinked(performerId, performerName, updateMeta || (isMerged && !isCatalogue) ? stashdbId : undefined)
               : staged
               ? await self._selectPerformerInPendingForm(performerId, {
                   name: performerName,
@@ -2887,7 +2893,7 @@
 
         // A stored result can be older than what has been added since
         const gallery = await SS.getGallery(galleryId).catch(() => null);
-        const taggedIds = new Set((gallery?.performers || []).map(p => String(p.id)));
+        const taggedIds = new Set([...(gallery?.performers || []).map(p => String(p.id)), ...(modal._addedToGallery || [])]);
 
         const personsDiv = resultsDiv.querySelector('.ss-persons');
 
@@ -2908,6 +2914,7 @@
           const dismissed = performer.status === 'dismissed';
           const photo = SS.PerformerMerge.photoUrl(performer);
           const alreadyTagged = localPerformer && taggedIds.has(String(localPerformer.id));
+          personDiv.dataset.key = performer.key;
           if (dismissed) personDiv.classList.add('ss-person-dismissed');
           else if (!alreadyTagged) personDiv.dataset.mergeKey = performer.key;
           const esc = (s) => SS.escapeHtml(String(s ?? ''));
@@ -2932,10 +2939,8 @@
                   ${this._matchLinksHtml(match, galStashboxUrl, galEndpoint, localPerformer)}
                 </div>
                 ${SS.PerformerMerge.mergedHtml(performer)}
-                ${SS.PerformerMerge.matchFacesHtml(performer, performer.member_ids?.length ? performer.member_ids : [performer.performer_id], !dismissed && !alreadyTagged)}
-                ${dismissed ? `
-                <div class="ss-match-buttons"><button type="button" class="ss-btn ss-btn-tiny ss-btn-secondary ss-gallery-dismiss-btn" data-key="${esc(performer.key)}">Undismiss</button></div>
-                ` : alreadyTagged ? `
+                ${SS.PerformerMerge.matchFacesHtml(performer, performer.member_ids?.length ? performer.member_ids : [performer.performer_id], !alreadyTagged)}
+                ${alreadyTagged ? `
                 <div class="ss-actions"><span class="ss-local-status ss-already-tagged">Already tagged on gallery</span></div>
                 ` : `<div class="ss-gallery-performer-actions">
                   <div class="ss-gallery-tag-toggle">
@@ -2967,10 +2972,10 @@
                       <span class="ss-local-status ss-not-in-library">Not in library</span>
                     `}
                   </div>
-                  <div class="ss-match-buttons">
-                    <button type="button" class="ss-btn ss-btn-tiny ss-btn-secondary ss-gallery-dismiss-btn" data-key="${esc(performer.key)}">Dismiss</button>
-                    ${SS.PerformerMerge.buttonHtml(performer)}
-                  </div>
+                </div>
+                <div class="ss-match-buttons">
+                  <button type="button" class="ss-btn ss-btn-tiny ss-btn-secondary ss-gallery-dismiss-btn">${dismissed ? 'Undismiss' : 'Dismiss'}</button>
+                  ${SS.PerformerMerge.buttonHtml(performer)}
                 </div>`}
               </div>
             </div>
@@ -2979,39 +2984,75 @@
           personsDiv.appendChild(personDiv);
         }
 
-        if (!resultsDiv.querySelector('.ss-gallery-accept-btn')) {
-          resultsDiv.querySelector('.ss-accept-all-btn').style.display = 'none';
-        }
-
         SS.PerformerMerge.loadFaces(personsDiv, galleryId);
 
-        const undecidedKeys = new Set(Array.from(personsDiv.querySelectorAll('[data-merge-key]'), el => el.dataset.mergeKey));
-        const mergeable = results.performers.filter(p => p.status !== 'dismissed' && undecidedKeys.has(p.key));
-        const reload = () => this.showGalleryScan(modal, galleryId);
+        // Undecided cards have data-merge-key
+        const undecided = () => Array.from(personsDiv.querySelectorAll('[data-merge-key]'));
+        modal._updateGalleryButtons = () => {
+          const cards = undecided();
+          resultsDiv.querySelector('.ss-accept-all-btn').style.display = cards.length ? '' : 'none';
+          resultsDiv.querySelectorAll('.ss-merge-start-btn').forEach(btn => { btn.hidden = cards.length < 2; });
+        };
+        modal._updateGalleryButtons();
+
+        // Shows the merged result, without losing the user's place or choices
+        const reload = async () => {
+          const scrolled = [];
+          for (let el = resultsDiv; el && el !== document.body; el = el.parentElement) {
+            if (el.scrollTop) scrolled.push([el, el.scrollTop]);
+          }
+          const ticked = new Set(Array.from(personsDiv.querySelectorAll('.ss-tag-images-toggle:checked'),
+            box => box.closest('.ss-person').dataset.key));
+          try {
+            const status = await this.galleryScan('status', galleryId);
+            if (!modal.isConnected) return;
+            if (!status.result) {
+              await this.showGalleryScan(modal, galleryId);
+              return;
+            }
+            await this.renderGalleryResults(modal, status.result, galleryId, status);
+            const keysOf = new Map(status.result.performers.map(p => [p.key, [p.key, ...(p.member_keys || [])]]));
+            resultsDiv.querySelectorAll('.ss-tag-images-toggle').forEach(box => {
+              box.checked = (keysOf.get(box.closest('.ss-person').dataset.key) || []).some(k => ticked.has(k));
+            });
+            scrolled.forEach(([el, top]) => { el.scrollTop = top; });
+          } catch (err) {
+            SS.showToast?.(`Merged, but the list could not be updated: ${err.message}`, 'error', 6000);
+          }
+        };
         resultsDiv.querySelectorAll('.ss-merge-start-btn').forEach(btn => {
-          if (mergeable.length < 2) btn.remove();
-          else btn.addEventListener('click', () => SS.PerformerMerge.start({
-            root: resultsDiv, galleryId, candidates: mergeable, key: btn.dataset.key, onMerged: reload,
-          }));
+          btn.addEventListener('click', () => {
+            const keys = new Set(undecided().map(el => el.dataset.mergeKey));
+            SS.PerformerMerge.start({
+              root: resultsDiv, galleryId, candidates: results.performers.filter(p => p.status !== 'dismissed' && keys.has(p.key)),
+              key: btn.dataset.key, onMerged: reload,
+            });
+          });
         });
 
         resultsDiv.querySelectorAll('.ss-gallery-dismiss-btn').forEach(btn => {
-          const label = btn.textContent;
           btn.addEventListener('click', async () => {
+            const card = btn.closest('.ss-person');
+            const { key } = card.dataset;
+            const dismiss = !card.classList.contains('ss-person-dismissed');
             btn.disabled = true;
-            btn.textContent = `${label}ing...`;
+            btn.textContent = dismiss ? 'Dismissing...' : 'Undismissing...';
             try {
               const settings = await SS.getSettings();
               const result = await SS.runPluginOperation('identify_gallery_dismiss', {
-                sidecar_url: settings.sidecarUrl, gallery_id: galleryId, key: btn.dataset.key, dismissed: label === 'Dismiss',
+                sidecar_url: settings.sidecarUrl, gallery_id: galleryId, key, dismissed: dismiss,
               });
               if (result.error) throw new Error(result.error);
-              await reload();
+              card.classList.toggle('ss-person-dismissed', dismiss);
+              if (dismiss) delete card.dataset.mergeKey;
+              else card.dataset.mergeKey = key;
+              results.performers.find(p => p.key === key).status = dismiss ? 'dismissed' : 'pending';
+              modal._updateGalleryButtons();
             } catch (err) {
-              btn.disabled = false;
-              btn.textContent = label;
               this._showButtonError(btn, err);
             }
+            btn.disabled = false;
+            btn.textContent = card.classList.contains('ss-person-dismissed') ? 'Undismiss' : 'Dismiss';
           });
         });
 
@@ -3036,10 +3077,11 @@
           // so per-image tagging below always mutates directly.
           const staged = !!this._findSaveButton();
           if (btn.dataset.mergedKey) await SS.PerformerMerge.applyLinks(performerId, btn.dataset.mergedKey);
-          await SS.PerformerMerge.applyPhoto(targetGalleryId, btn.closest('.ss-person').dataset.mergeKey, performerId);
+          await SS.PerformerMerge.applyPhoto(targetGalleryId, btn.closest('.ss-person').dataset.key, performerId);
           const success = staged
             ? await this._selectPerformerInPendingForm(performerId, { name: performerName, stashdbId })
             : await this.addPerformerToGallery(targetGalleryId, performerId);
+          if (success) (modal._addedToGallery ??= new Set()).add(String(performerId));
 
           if (success && wantsImageTags(btn)) {
             btn.textContent = 'Tagging images...';
@@ -3073,9 +3115,18 @@
           }
 
           btn.textContent = 'Adding...';
-          const success = await applyToGallery(
-            btn, btn.dataset.performerId, btn.dataset.performerName, btn.dataset.stashdbId,
-          );
+          let success;
+          try {
+            success = await applyToGallery(
+              btn, btn.dataset.performerId, btn.dataset.performerName, btn.dataset.stashdbId,
+            );
+          } catch (err) {
+            btn.textContent = 'Failed';
+            btn.classList.add('ss-btn-error');
+            btn.disabled = false;
+            this._showButtonError(btn, err);
+            return false;
+          }
 
           if (success) {
             btn.textContent = `${staged ? 'Added to form' : 'Added to gallery'}${wantsImageTags(btn) ? ' + images' : ''}`;
@@ -3122,7 +3173,7 @@
 
           const staged = !!this._findSaveButton();
           let successCount = 0;
-          const buttons = Array.from(resultsDiv.querySelectorAll('.ss-gallery-accept-btn:not(:disabled)'));
+          const buttons = Array.from(resultsDiv.querySelectorAll('[data-merge-key] .ss-gallery-accept-btn:not(:disabled)'));
           for (const btn of buttons) {
             const ok = await runGalleryAccept(btn, true);
             if (ok) successCount += 1;

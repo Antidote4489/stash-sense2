@@ -2,7 +2,7 @@
  * Stash Sense Performer Merge
  * What both views of a gallery's matches share (the recommendations page and
  * the window of the gallery button): face pictures, and marking several matches
- * as the same person. Also the "Merged performers" tab.
+ * as the same person. Also the "Merged" tab.
  */
 (function() {
   'use strict';
@@ -22,6 +22,26 @@
     if (result.error) throw new Error(typeof result.error === 'string' ? result.error : 'The request was refused.');
     return result;
   }
+
+  // Adding the last match reloads the page, so messages are shown again after that
+  const NOTICES = 'ss-merge-notices';
+  const NOTICE_MS = 8000;
+
+  function notify(message, type = 'error') {
+    SS.showToast?.(message, type, NOTICE_MS);
+    try {
+      const notices = JSON.parse(sessionStorage.getItem(NOTICES) || '[]');
+      sessionStorage.setItem(NOTICES, JSON.stringify([...notices, { message, type, time: Date.now() }]));
+    } catch (e) { /* no storage: shown once */ }
+  }
+
+  setTimeout(() => {
+    try {
+      const notices = JSON.parse(sessionStorage.getItem(NOTICES) || '[]');
+      sessionStorage.removeItem(NOTICES);
+      notices.filter(n => Date.now() - n.time < 2 * NOTICE_MS).forEach(n => SS.showToast?.(n.message, n.type, NOTICE_MS));
+    } catch (e) { /* no storage */ }
+  }, 500);
 
   function photoHtml(url, name) {
     const src = url ? SS.thumbnailUrl(url) : SS.fallbackIconUri('performer');
@@ -79,17 +99,22 @@
     return `<div class="ss-face-strip" ${photoKey ? `data-photo-key="${esc(photoKey)}" ` : ''}data-face-ids="${esc(JSON.stringify(ids || []))}">${'<span class="ss-face-slot"></span>'.repeat(4)}</div>`;
   }
 
+  const sameFace = (a, b) => a.image_id === b.image_id && a.performer_id === b.performer_id;
+
   async function fillStrip(strip, galleryId) {
     const ids = JSON.parse(strip.dataset.faceIds);
     try {
-      const { faces } = ids.length
+      const { faces: found } = ids.length
         ? await once(`faces|${galleryId}|${ids.join(',')}`, () => apiCall('gallery_faces', { gallery_id: galleryId, performer_ids: ids }))
         : { faces: [] };
-      strip.innerHTML = faces.map(f => {
+      const faces = [...found]; // `found` stays cached
+      const photo = strip.dataset.photoKey && photos.get(`${galleryId}|${strip.dataset.photoKey}`);
+      if (photo && !faces.some(f => sameFace(f, photo))) faces.splice(3, 1, photo); // chosen before a merge
+      strip.innerHTML = faces.map((f, i) => {
         const title = `${Math.round(f.confidence * 100)}% match, open the image`;
         const link = `<a class="ss-face-slot" href="/images/${encodeURIComponent(f.image_id)}" target="_blank" rel="noopener" title="${title}" aria-label="${title}"></a>`;
         return strip.dataset.photoKey
-          ? `<div class="ss-face-choice">${link}<label><input type="checkbox" /> Use</label></div>` : link;
+          ? `<div class="ss-face-choice">${link}<label><input type="checkbox" aria-label="Use picture ${i + 1} as photo" /> Use</label></div>` : link;
       }).join('');
       if (strip.dataset.photoKey) offerPhotos(strip, faces, `${galleryId}|${strip.dataset.photoKey}`);
       strip.hidden = !faces.length;
@@ -119,12 +144,11 @@
     strip.insertAdjacentHTML('beforebegin', '<div class="ss-merge-hint ss-photo-hint">No source has a photo. Use one of these?</div>');
     const boxes = Array.from(strip.querySelectorAll('input'));
     boxes.forEach((box, i) => {
-      const { image_id: imageId, performer_id: id } = faces[i];
       const saved = photos.get(photoKey);
-      box.checked = saved?.image_id === imageId && saved?.face_performer_id === id;
+      box.checked = !!saved && sameFace(saved, faces[i]);
       box.addEventListener('change', () => {
         boxes.forEach(other => { if (other !== box) other.checked = false; });
-        if (box.checked) photos.set(photoKey, { image_id: imageId, face_performer_id: id });
+        if (box.checked) photos.set(photoKey, faces[i]);
         else photos.delete(photoKey);
       });
     });
@@ -135,12 +159,14 @@
     const face = photos.get(`${galleryId}|${key}`);
     if (!face || !performerId) return;
     try {
-      const { changed } = await apiCall('performer_links_photo', { performer_id: String(performerId), ...face });
+      const { changed } = await apiCall('performer_links_photo', {
+        performer_id: String(performerId), image_id: face.image_id, face_performer_id: face.performer_id,
+      });
       photos.delete(`${galleryId}|${key}`);
-      if (!changed) SS.showToast?.('The performer already has a photo, so it was kept.', 'info', 6000);
+      if (!changed) notify('The performer already has a photo, so it was kept.', 'info');
     } catch (e) {
       console.error(`[${SS.PLUGIN_NAME}] Could not set the photo of performer ${performerId}:`, e);
-      SS.showToast?.(`Added, but the photo could not be set: ${e.message}`, 'error', 8000);
+      notify(`Added, but the photo could not be set: ${e.message}`);
     }
   }
 
@@ -248,11 +274,17 @@
     compareBtn.addEventListener('click', () => openCompare({
       galleryId,
       keys: [...chosen],
-      onMerged: () => { cancel(); onMerged(); },
+      onMerged: (mainKey) => {
+        const photo = [...chosen].map(k => photos.get(`${galleryId}|${k}`)).find(Boolean);
+        if (photo) photos.set(`${galleryId}|${mainKey}`, photo);
+        cancel();
+        onMerged();
+      },
     }));
     root.classList.add('ss-merge-choosing');
     root.appendChild(bar);
     update();
+    added.map(label => label.querySelector('input:not(:disabled)')).find(Boolean)?.focus({ preventScroll: true });
   }
 
   // ==================== Compare window ====================
@@ -283,19 +315,34 @@
     return `<tr class="${same ? 'ss-merge-same' : ''}"><th scope="row">${label}</th>${values.map(v => `<td>${valueHtml(field, v)}</td>`).join('')}</tr>`;
   }
 
+  let openDialog = null;
+  SS.onNavigate(() => openDialog?.close());
+
   async function openCompare({ galleryId, keys, onMerged }) {
     // A real dialog: Escape closes it, and focus stays inside
     const dialog = document.createElement('dialog');
     dialog.className = 'ss-merge-dialog';
     dialog.setAttribute('aria-label', 'Same person?');
     dialog.innerHTML = '<h3>Same person?</h3><div class="ss-merge-content"><div class="ss-spinner"></div></div>';
+    dialog.tabIndex = -1;
     let busy = false;
+    // The windows below listen for Escape too, and get it when the focused button was just disabled
+    const onKey = (e) => {
+      if (e.key !== 'Escape') return;
+      e.stopPropagation();
+      e.preventDefault();
+      if (!busy) dialog.close();
+    };
+    document.addEventListener('keydown', onKey, true);
     dialog.addEventListener('cancel', (e) => { if (busy) e.preventDefault(); });
-    dialog.addEventListener('close', () => dialog.remove());
-    // The windows below listen for Escape too
-    dialog.addEventListener('keydown', (e) => e.stopPropagation());
+    dialog.addEventListener('close', () => {
+      document.removeEventListener('keydown', onKey, true);
+      dialog.remove();
+      if (openDialog === dialog) openDialog = null;
+    });
     document.body.appendChild(dialog);
     dialog.showModal();
+    openDialog = dialog;
     const content = dialog.querySelector('.ss-merge-content');
 
     let data;
@@ -319,7 +366,7 @@
           ${r.is_library && r.source !== 'local' ? '<small>In your library</small>' : ''}
           ${r.reached ? '' : '<small class="ss-merge-error">Details unavailable</small>'}</th>`).join('')}</tr></thead>
         <tbody>
-          <tr><th scope="row">In this gallery</th>${records.map(r => `<td>${facesHtml([r.member_id])}</td>`).join('')}</tr>
+          <tr><th scope="row">In this gallery</th>${records.map(r => `<td>${facesHtml(r.member_ids)}</td>`).join('')}</tr>
           ${FIELDS.map(f => rowHtml(f, records)).join('')}
         </tbody>
       </table></div>
@@ -340,10 +387,10 @@
     const message = content.querySelector('.ss-merge-message');
     const mergeBtn = content.querySelector('[data-action="merge"]');
     const cancelBtn = content.querySelector('[data-action="cancel"]');
-    let confirmed = false;
+    let confirmed = [];
 
     const reset = () => {
-      confirmed = false;
+      confirmed = [];
       message.textContent = '';
       mergeBtn.textContent = 'Merge';
       mergeBtn.classList.remove('ss-btn-danger');
@@ -354,51 +401,52 @@
     cancelBtn.addEventListener('click', () => dialog.close());
     mergeBtn.addEventListener('click', async () => {
       const controls = Array.from(content.querySelectorAll('input, button'));
+      const mainKey = content.querySelector('[name="ss-merge-main"]:checked').value;
       busy = true;
+      dialog.focus();
       controls.forEach(el => { el.disabled = true; });
       mergeBtn.textContent = 'Merging...';
       try {
         const result = await apiCall('performer_links_merge', {
-          gallery_id: galleryId, keys, confirm_library_merge: confirmed,
-          main_key: content.querySelector('[name="ss-merge-main"]:checked').value,
+          gallery_id: galleryId, keys, confirm_remove: confirmed, main_key: mainKey,
         });
         if (result.needs_confirmation) {
-          confirmed = true;
-          message.textContent = `${result.remove.length > 1 ? 'Several of them' : 'Both'} are in your library. ${result.remove.map(p => p.name).join(', ')} will be merged into ${result.keep.name} and then deleted, without their custom fields. This cannot be undone.`;
+          confirmed = result.remove.map(p => p.id);
+          const lost = [...new Set(result.remove.flatMap(p => p.lost))]
+            .map(f => (FIELDS.find(([field]) => field === f)?.[1] || f.replace('100', '').replace(/_/g, ' ')).toLowerCase());
+          message.textContent = `${result.remove.length > 1 ? 'Several of them' : 'Both'} are in your library. ${result.remove.map(p => p.name).join(', ')} will be merged into ${result.keep.name} and then deleted. This cannot be undone. Not kept: ${[...lost, 'custom fields'].join(', ')}.`;
           mergeBtn.textContent = 'Merge and delete';
           mergeBtn.classList.add('ss-btn-danger');
           return;
         }
         dialog.close();
         reportMissing(result.missing_sources);
-        onMerged();
+        if (result.not_deleted?.length) notify(`Merged, but ${result.not_deleted.join(', ')} could not be deleted from Stash.`);
+        onMerged(mainKey);
       } catch (e) {
         reset();
         message.textContent = e.message;
+        if (!dialog.isConnected) notify(`Could not merge the performers: ${e.message}`);
       } finally {
         busy = false;
         controls.forEach(el => { el.disabled = false; });
+        if (dialog.isConnected) mergeBtn.focus();
       }
     });
   }
 
   function reportMissing(sources) {
     if (sources?.length) {
-      SS.showToast?.(`Merged, but ${sources.join(', ')} could not be reached, so their details are missing.`, 'error', 8000);
+      notify(`The details from ${sources.join(', ')} could not be added.`);
     }
   }
 
-  /** Complete a performer that was just added for a merged match. They are added either way. */
+  /** Complete the library performer chosen or created for a merged match. Throws if they are someone else on StashDB. */
   async function applyLinks(performerId, key) {
-    try {
-      reportMissing((await apiCall('performer_links_apply', { performer_id: String(performerId), key })).missing_sources);
-    } catch (e) {
-      console.error(`[${SS.PLUGIN_NAME}] Could not complete performer ${performerId}:`, e);
-      SS.showToast?.(`Added, but the details of the other sources could not be filled in: ${e.message}`, 'error', 8000);
-    }
+    reportMissing((await apiCall('performer_links_apply', { performer_id: String(performerId), key })).missing_sources);
   }
 
-  // ==================== "Merged performers" tab ====================
+  // ==================== "Merged" tab ====================
 
   function groupHtml(group) {
     const [main, ...others] = group.records;
@@ -452,6 +500,7 @@
           remove.textContent = 'Removing...';
           try {
             await apiCall('performer_links_remove', { group_id: Number(row.dataset.groupId) });
+            SS.PerformerMerge.changed = true;
             await renderMerged(panel);
           } catch (e) {
             ask();
@@ -471,7 +520,7 @@
     if (!settingsTab || !settingsPanel) return;
 
     const tab = SS.createElement('button', {
-      className: 'ss-page-tab', textContent: 'Merged performers', attrs: { 'data-tab': 'merged' },
+      className: 'ss-page-tab', textContent: 'Merged', attrs: { 'data-tab': 'merged' },
     });
     settingsTab.before(tab);
     const panel = SS.createElement('div', { id: 'ss-merged', className: 'ss-page-panel', attrs: { 'data-panel': 'merged' } });

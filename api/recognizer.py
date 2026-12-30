@@ -438,17 +438,27 @@ class FaceRecognizer(FaceDetector):
     def apply_user_links(self, links: list[dict]) -> None:
         """Treat records the user merged (RecommendationsDB.get_performer_links) as one person. Replaces
         performer_link_index instead of editing it: scene_matcher caches by object identity."""
-        members: dict[int, set[str]] = {}
+        from performer_links import may_join
+        own: dict[int, set[str]] = {}
         mains: dict[int, str] = {}
         for link in links:
-            uid = link["universal_id"]
-            # Including what the dataset links to it, or those records would only be half connected
-            members.setdefault(link["group_id"], set()).update([uid, *self.dataset_link_index.get(uid, [])])
+            own.setdefault(link["group_id"], set()).add(link["universal_id"])
             if link["is_main"]:
-                mains[link["group_id"]] = uid
+                mains[link["group_id"]] = link["universal_id"]
+        members: dict[int, set[str]] = {}
+        separated: dict[str, list[str]] = {}
+        for group_id, uids in own.items():
+            members[group_id] = set(uids)
+            # Including what the dataset links to them, or those records would only be half connected
+            for uid in {u for m in uids for u in self.dataset_link_index.get(m, [])} - uids:
+                linked = self.dataset_link_index.get(uid, [])
+                if may_join(uids, uid, linked):
+                    members[group_id].add(uid)
+                else:
+                    separated[uid] = [u for u in separated.get(uid, linked) if u not in uids]
         self.user_link_main = {uid: mains[g] for g, uids in members.items() if g in mains for uid in uids}
         self.performer_link_index = {
-            **self.dataset_link_index, **{uid: sorted(uids - {uid}) for uids in members.values() for uid in uids},
+            **self.dataset_link_index, **separated, **{uid: sorted(uids - {uid}) for uids in members.values() for uid in uids},
         }
 
     def _to_user_main(self, matches: list["PerformerMatch"]) -> list["PerformerMatch"]:

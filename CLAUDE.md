@@ -258,7 +258,7 @@ Translation: `recommendations_router.py:update_performer_fields()`
 - `api/performer_links.py` / `api/performer_links_router.py` — Combining matches of merged performers; `/performer-links/*` endpoints
 - `api/performer_data.py` — Loads a source record's details and works out what a library performer is missing
 - `api/delta_scope.py` — Refresh Outdated / Face Recommendations delta-scoping decision (`scenes_needing_rematch`), see "Delta-scoped Refresh Outdated / Face Recommendations" above
-- `plugin/stash-sense-performer-merge.js` — Face pictures, merging and the "Merged performers" tab, shared by both gallery views
+- `plugin/stash-sense-performer-merge.js` — Face pictures, merging and the "Merged" tab, shared by both gallery views
 - `plugin/stash-sense-recommendations.js` — Recommendations dashboard UI
 - `plugin/stash-sense-settings.js` — Settings and model management UI
 - `plugin/stash-sense-operations.js` — Operation queue UI

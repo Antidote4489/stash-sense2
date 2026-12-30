@@ -5068,6 +5068,22 @@ a.ss-face-slot:focus-visible {
   opacity: 0.5;
 }
 
+.ss-person-dismissed .ss-gallery-performer-actions,
+.ss-person-dismissed .ss-merge-start-btn,
+.ss-person-dismissed .ss-photo-hint,
+.ss-person-dismissed .ss-face-choice label,
+.ss-merge-start-btn[hidden] {
+  display: none;
+}
+
+@media (max-width: 600px) {
+  /* Stacked flex items get a wrong height while their pictures load */
+  .ss-sfm-persons {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 /* Choosing who is the same person */
 .ss-merge-choosing .ss-match-buttons,
 .ss-merge-choosing .ss-gallery-performer-actions,
@@ -5135,6 +5151,10 @@ a.ss-face-slot:focus-visible {
   color: #fff;
   border: 1px solid #444;
   border-radius: 10px;
+}
+
+.ss-merge-dialog:focus {
+  outline: none;
 }
 
 .ss-merge-dialog::backdrop {

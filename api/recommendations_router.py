@@ -18,7 +18,7 @@ import face_config
 from recommendations_db import Recommendation, RecommendationsDB
 from performer_data import stashbox_update_fields
 from performer_disambiguation import get_disambiguation
-from performer_links import combine_candidates, find_candidate
+from performer_links import combine_candidates, find_candidate, person_ids
 from rate_limiter import user_is_waiting
 from stash_client_unified import StashClientUnified
 from analyzers import DuplicatePerformerAnalyzer, DuplicateSceneFilesAnalyzer, DuplicateScenesAnalyzer, UpstreamPerformerAnalyzer, UpstreamTagAnalyzer, UpstreamStudioAnalyzer, UpstreamSceneAnalyzer
@@ -4959,7 +4959,8 @@ def _close_gallery_face_match_if_decided(db: RecommendationsDB, rec: Recommendat
     if any(c["status"] == "accepted" for c in rec.details["candidates"]):
         # From here on only the table counts, see gallery_dismissals
         db.set_gallery_dismissed(
-            rec.target_id, [c["key"] for c in rec.details["candidates"] if c["status"] == "dismissed"], True)
+            rec.target_id,
+            [uid for c in rec.details["candidates"] if c["status"] == "dismissed" for uid in person_ids(c)], True)
         db.resolve_recommendation(rec.id, action="accepted")
         return "resolved"
     db.dismiss_recommendation(rec.id, reason="Every performer dismissed")
@@ -5032,11 +5033,18 @@ async def accept_gallery_face_matches(request: AcceptGalleryFaceMatchesRequest):
                 [i for i in candidate["image_ids"] if i in existing_images], [performer_id],
             )
 
+    # Other performers may have been decided on or the gallery scanned again meanwhile. No await from here on.
+    before, rec = rec, db.get_recommendation(rec.id) or rec
     for candidate, performer_id in accepted:
-        for stored in rec.details["candidates"]:
-            if stored["status"] == "pending" and stored["key"] in candidate["member_keys"]:
-                stored["status"] = "accepted"
-                stored["local_performer_id"] = performer_id
+        done = {"status": "accepted", "local_performer_id": performer_id}
+        stored = {c["key"]: c for c in rec.details["candidates"]}
+        for old in before.details["candidates"]:
+            if old["key"] not in candidate["member_keys"] or old["status"] != "pending":
+                continue
+            if old["key"] in stored:
+                stored[old["key"]].update(done)
+            else:
+                rec.details["candidates"].append({**old, **done})
     db.update_recommendation_details(rec.id, rec.details)
     return {
         "success": True, "status": _close_gallery_face_match_if_decided(db, rec),
@@ -5057,7 +5065,9 @@ def gallery_dismissals(db: RecommendationsDB, gallery_id: str, rec: Optional[Rec
     """The records dismissed for a gallery, in either view."""
     dismissed = db.get_gallery_dismissals(gallery_id)
     if rec and rec.status != "resolved":
-        dismissed |= {c["key"] for c in rec.details["candidates"] if c["status"] == "dismissed"}
+        # Dismissing a gallery as a whole leaves its undecided performers pending
+        states = ("dismissed", "pending") if rec.status == "dismissed" else ("dismissed",)
+        dismissed |= {uid for c in rec.details["candidates"] if c["status"] in states for uid in person_ids(c)}
     return dismissed
 
 
@@ -5067,14 +5077,23 @@ def dismiss_in_gallery(db: RecommendationsDB, gallery_id: str, key: str, dismiss
     from performer_links_router import gallery_candidates
     rec = db.get_recommendation_for_target("gallery_face_match", "gallery", gallery_id)
     done = gallery_dismissals(db, gallery_id, rec)
-    candidates = rec.details["candidates"] if rec and rec.status == "pending" else [
-        {**c, "status": "dismissed" if c["key"] in done else "pending"} for c in gallery_candidates(db, gallery_id)
-    ]
-    chosen = find_candidate(
-        combine_candidates(candidates, db.get_performer_links()), key, "pending" if dismissed else "dismissed")
+    links = db.get_performer_links()
+
+    def find(candidates):
+        return find_candidate(combine_candidates(candidates, links), key, "pending" if dismissed else "dismissed")
+
+    candidates = rec.details["candidates"] if rec and rec.status == "pending" else []
+    chosen = find(candidates)
+    if not chosen:
+        # The window shows the latest scan, which the recommendation can lack
+        candidates = [{**c, "status": "pending" if done.isdisjoint(person_ids(c)) else "dismissed"}
+                      for c in gallery_candidates(db, gallery_id)]
+        chosen = find(candidates)
     if not chosen:
         raise HTTPException(status_code=404, detail="Performer not found or already decided")
-    db.set_gallery_dismissed(gallery_id, chosen["member_keys"], dismissed)
+    ids = {chosen["key"], *(r["key"] for r in chosen["merged"])}.union(
+        *(person_ids(c) for c in candidates if c["key"] in chosen["member_keys"]))
+    db.set_gallery_dismissed(gallery_id, sorted(ids), dismissed)
     if not rec or rec.status not in ("pending", "dismissed"):
         return rec.status if rec else None
 
@@ -5086,10 +5105,6 @@ def dismiss_in_gallery(db: RecommendationsDB, gallery_id: str, key: str, dismiss
         rec.details["candidates"] = [accepted.get(c["key"], c) for c in candidates]
         db.reopen_recommendation(rec.id, rec.details)
         db.undismiss(rec.type, rec.target_type, rec.target_id)
-        left = db.get_gallery_dismissals(gallery_id)
-        for c in rec.details["candidates"]:
-            if c["status"] == "pending" and c["key"] in left:
-                c["status"] = "dismissed"
     for c in rec.details["candidates"]:
         if c["key"] in chosen["member_keys"] and c["status"] != "accepted":
             c["status"] = "dismissed" if dismissed else "pending"

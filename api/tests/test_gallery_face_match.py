@@ -606,3 +606,95 @@ async def test_accepting_a_merged_match_for_someone_else_on_stashdb_is_refused(d
             recommendation_id=rec_id, selections=[{"key": U1, "resolved_performer_id": "5"}]))
     assert e.value.status_code == 409 and "StashDB" in e.value.detail
     finalize.assert_not_awaited()
+
+
+async def _rescan(db, *performers, **kw):
+    """As a manual scan does."""
+    from analyzers.gallery_face_match import refresh_pending
+    result = _result(1, performers, **kw)
+    db.save_gallery_result("1", result.model_dump())
+    [rec] = _recs(db)
+    refresh_pending(db, rec, result)
+
+
+def _statuses(db):
+    return {c["key"]: c["status"] for c in _recs(db)[0].details["candidates"]}
+
+
+async def test_rescan_recognizes_an_accepted_performer_as_a_library_match(db, pending):
+    rec_id, _ = pending
+    await _accept(rec_id, 1)
+    await _rescan(db, _performer(1, universal_id="local:7", endpoint="local", local_performer_id="7"), _performer(2))
+    assert _statuses(db) == {U1: "accepted", U2: "pending"}
+
+
+async def test_rescan_keeps_an_accepted_performer_it_does_not_find(db, pending):
+    rec_id, _ = pending
+    await _accept(rec_id, 1)
+    await _rescan(db, _performer(2))
+    assert _statuses(db) == {U1: "accepted", U2: "pending"}
+
+
+async def test_rescan_recognizes_a_dismissed_performer_by_another_source(db, pending):
+    await _store_result(db, 1, 2)
+    await _dismiss(U2)
+    await _rescan(db, _performer(1), _performer(9, universal_id="fansdb.cc:x", linked_universal_ids=[U2]))
+    assert _statuses(db) == {U1: "pending", "fansdb.cc:x": "dismissed"}
+    assert await _window() == {U1: "pending", "fansdb.cc:x": "dismissed"}
+    await _dismiss("fansdb.cc:x", dismissed=False)
+    assert (await _window())["fansdb.cc:x"] == _statuses(db)["fansdb.cc:x"] == "pending"
+
+
+async def test_dismissing_a_merged_card_covers_records_not_found_yet(db, pending):
+    await _store_result(db, 1, 2)
+    db.save_performer_link_group([{"key": U2, "stashdb_id": "uuid2"}, {"key": "pornbox:9", "stashdb_id": "9"}], U2, None)
+    await _dismiss(U2)
+    await _rescan(db, _performer(1), _performer(9, universal_id="pornbox:9", source="pornbox"))
+    assert _statuses(db) == {U1: "pending", "pornbox:9": "dismissed"}
+
+
+async def test_older_dismissals_survive_incomplete_rescans(db, pending):
+    rec_id, _ = pending
+    details = db.get_recommendation(rec_id).details
+    details["candidates"][0]["status"] = "dismissed"
+    db.update_recommendation_details(rec_id, details)
+    await _rescan(db, _performer(2), incomplete=True)
+    await _rescan(db, _performer(1), _performer(2))
+    assert _statuses(db) == {U1: "dismissed", U2: "pending"}
+
+
+async def test_accepting_keeps_what_was_decided_meanwhile(db, pending):
+    rec_id, stash = pending
+    await _store_result(db, 1, 2)
+
+    async def add(*a):
+        await _dismiss(U2)
+
+    stash.add_performers_to_gallery = add
+    assert (await _accept(rec_id, 1))["status"] == "resolved"
+    assert {c["key"]: c["status"] for c in db.get_recommendation(rec_id).details["candidates"]} == {
+        U1: "accepted", U2: "dismissed"}
+
+
+async def test_dismissing_the_gallery_shows_in_the_window(db, pending):
+    rec_id, _ = pending
+    await _store_result(db, 1, 2)
+    await rr.dismiss_recommendation(rec_id, rr.DismissRequest())
+    assert await _window() == {U1: "dismissed", U2: "dismissed"}
+
+
+async def test_window_can_dismiss_someone_the_recommendation_lacks(db, pending):
+    rec_id, _ = pending
+    await _store_result(db, 1, 3)
+    assert (await _dismiss("stashdb.org:uuid3"))["success"]
+    assert (await _window())["stashdb.org:uuid3"] == "dismissed"
+    assert _statuses(db) == {U1: "pending", U2: "pending"}
+
+
+def test_upgrade_keeps_earlier_dismissals(tmp_path):
+    db = RecommendationsDB(tmp_path / "old.db")
+    db.create_recommendation("gallery_face_match", "gallery", "5", {"candidates": [
+        {"key": U1, "status": "dismissed"}, {"key": U2, "status": "accepted"}]})
+    with db._connection() as conn:
+        conn.executescript("DROP TABLE gallery_dismissals; DROP TABLE performer_links; UPDATE schema_version SET version = 27")
+    assert RecommendationsDB(tmp_path / "old.db").get_gallery_dismissals("5") == {U1}

@@ -14,7 +14,7 @@
   gallery button (now requires sidecar v0.55.0+).
 - Feature: every gallery match shows some of its faces from that gallery, and the gallery window can dismiss matches.
 - Feature: if no source has a photo of a performer, one of the faces from the gallery can be used.
-- Feature: a "Merged performers" tab lists your merges and can remove a connection for new matches.
+- Feature: a "Merged" tab lists your merges and can remove a connection for new matches.
 - Fix: a quote in a performer's name could break the page.
 
 ## 2026-12-29

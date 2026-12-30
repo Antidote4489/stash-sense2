@@ -38,7 +38,7 @@ def test_secondary_alone_is_shown_as_the_main_record(db):
     db.save_performer_link_group([cand(A), cand(B)], A, "7")
     [only] = combine_candidates([cand(B)], db.get_performer_links())
     assert (only["key"], only["endpoint"], only["local_performer_id"], only["member_keys"]) == (A, "stashdb.org", "7", [B])
-    assert only["member_ids"] == ["b"]
+    assert only["member_ids"] == ["b", "a"]  # an image identified on its own has the face stored as the main record
 
 
 def test_different_decisions_do_not_combine(db):
@@ -186,3 +186,24 @@ def test_user_links_can_be_ignored(db, monkeypatch):
     r = _recognizer(db.get_performer_links())
     config = MatchingConfig(apply_user_links=False)
     assert [m.universal_id for m in _face_matches(r, monkeypatch, [B, A], config)] == [B, A]
+
+
+def test_someone_else_on_stashdb_never_joins_through_the_dataset():
+    link = {"group_id": 1, "local_performer_id": None}
+    links = [{**link, "universal_id": u, "is_main": m, "record": {"key": u, "stashdb_id": u}}
+             for u, m in (("stashdb.org:a", 1), ("fansdb.cc:f", 0))]
+    stranger = {"key": "stashdb.org:a2", "stashdb_id": "a2", "linked_universal_ids": ["fansdb.cc:f"]}
+    [card] = combine_candidates([stranger], links)
+    assert card["key"] == "stashdb.org:a2" and card["merged"] == []
+    # A duplicate the dataset knows of the merged performer itself still joins
+    [card] = combine_candidates([{**stranger, "linked_universal_ids": ["stashdb.org:a"]}], links)
+    assert card["key"] == "stashdb.org:a"
+
+
+def test_matcher_keeps_someone_else_on_stashdb_apart(db):
+    from scene_matcher import _link_key
+    db.save_performer_link_group([cand(A), cand("fansdb.cc:f")], A, None)
+    r = _recognizer(db.get_performer_links(), dataset_links={
+        "fansdb.cc:f": ["stashdb.org:other"], "stashdb.org:other": ["fansdb.cc:f"]})
+    assert "stashdb.org:other" not in r.user_link_main and r.user_link_main["fansdb.cc:f"] == A
+    assert _link_key("stashdb.org:other", r.performer_link_index) != _link_key(A, r.performer_link_index)

@@ -17,6 +17,7 @@ import time
 from fastapi import HTTPException
 
 import memory_guard
+from performer_links import person_ids
 from .base import BaseAnalyzer, AnalysisResult
 
 logger = logging.getLogger(__name__)
@@ -63,21 +64,31 @@ def _details(gallery_id: str, title: str, result, candidates: list[dict]) -> tup
     }, max(c["confidence"] for c in candidates if c["status"] == "pending")
 
 
+def _with_dismissals(result, dismissed: set[str]) -> list[dict]:
+    candidates = [candidate_from_result(p.model_dump()) for p in result.performers]
+    return [{**c, "status": "pending" if dismissed.isdisjoint(person_ids(c)) else "dismissed"} for c in candidates]
+
+
 def refresh_pending(db, rec, result, title: Optional[str] = None) -> None:
     """Bring a pending recommendation up to date with a new scan of its gallery, keeping what was decided."""
-    accepted = {c["key"]: c for c in rec.details["candidates"] if c["status"] == "accepted"}
-    dismissed = db.get_gallery_dismissals(rec.target_id) | {
-        c["key"] for c in rec.details["candidates"] if c["status"] == "dismissed"}
-    candidates = [
-        accepted.get(p.universal_id)
-        or candidate_from_result(p.model_dump(), "dismissed" if p.universal_id in dismissed else "pending")
-        for p in result.performers
-    ]
+    db.set_gallery_dismissed(
+        rec.target_id, [uid for c in rec.details["candidates"] if c["status"] == "dismissed" for uid in person_ids(c)], True)
+    links = db.get_performer_links()
+    group_of = {link["universal_id"]: link["group_id"] for link in links}
+
+    def everyone(c: dict) -> set[str]:
+        groups = {group_of[c["key"]]} if c["key"] in group_of else set()
+        return person_ids(c) | {link["universal_id"] for link in links if link["group_id"] in groups}
+
+    accepted = [c for c in rec.details["candidates"] if c["status"] == "accepted"]
+    accepted_ids = set().union(*map(everyone, accepted))
+    # Whoever was accepted stays, however or whether they are found now
+    candidates = [*accepted, *(c for c in _with_dismissals(result, db.get_gallery_dismissals(rec.target_id))
+                               if accepted_ids.isdisjoint(person_ids(c)))]
     if any(c["status"] == "pending" for c in candidates):
         details, confidence = _details(rec.target_id, title or rec.details.get("gallery_title"), result, candidates)
         db.update_pending_recommendation_details(rec.type, "gallery", rec.target_id, details, confidence)
     elif accepted:
-        db.set_gallery_dismissed(rec.target_id, list(dismissed), True)
         db.resolve_recommendation(rec.id, action="accepted")
     elif not result.incomplete:
         db.delete_recommendation(rec.id)
@@ -218,9 +229,7 @@ class GalleryFaceMatchAnalyzer(BaseAnalyzer):
             refresh_pending(self.rec_db, existing, result, title)
             return 0
         dismissed = self.rec_db.get_gallery_dismissals(gallery_id)
-        candidates = [
-            candidate_from_result(p.model_dump(), "dismissed" if p.universal_id in dismissed else "pending") for p in result.performers
-        ]
+        candidates = _with_dismissals(result, dismissed)
         if not any(c["status"] == "pending" for c in candidates):
             return 0
         details, confidence = _details(gallery_id, title, result, candidates)

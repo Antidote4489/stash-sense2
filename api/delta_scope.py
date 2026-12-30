@@ -174,6 +174,10 @@ def scenes_needing_rematch(rec_db: "RecommendationsDB", candidates: list[dict]) 
 
     # ---- Tier 2: identity -----------------------------------------------
     dirty_uids = rec_db.get_dirty_universal_ids(reasons=["needs_rematch"])
+    # A match with a record the user merged is stored under the main record
+    links = rec_db.get_performer_links() if dirty_uids else []
+    dirty_groups = {link["group_id"] for link in links if link["universal_id"] in dirty_uids}
+    dirty_uids = [*dirty_uids, *(link["universal_id"] for link in links if link["is_main"] and link["group_id"] in dirty_groups)]
     tier2_hit_ids = rec_db.get_scene_ids_with_dirty_matches(dirty_uids) if dirty_uids else set()
     must_rematch |= {c["stash_scene_id"] for c in eligible if c["stash_scene_id"] in tier2_hit_ids}
 

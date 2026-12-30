@@ -2,6 +2,7 @@
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from fastapi import HTTPException
 
@@ -73,7 +74,7 @@ def merge(*keys, main=None, **kw):
 
 async def test_merging_remote_records_only_links_them(env):
     env.save_result(performer(A), performer(B))
-    assert await merge(A, B) == {"success": True, "missing_sources": []}
+    assert await merge(A, B) == {"success": True, "missing_sources": [], "not_deleted": []}
     assert [(link["universal_id"], link["is_main"]) for link in env.db.get_performer_links()] == [(A, 1), (B, 0)]
     assert env.log == []
 
@@ -130,8 +131,8 @@ async def test_two_library_performers_need_confirmation(env):
     assert result["needs_confirmation"] and result["keep"]["id"] == "7" and [p["id"] for p in result["remove"]] == ["8"]
     assert env.log == [] and env.db.get_performer_links() == []
 
-    assert (await merge(A, "local:8", confirm_library_merge=True))["success"]
-    assert [entry[0] for entry in env.log][:3] == ["merge", "update", "destroy"]
+    assert (await merge(A, "local:8", confirm_remove=["8"]))["success"]
+    assert [entry[0] for entry in env.log][:2] == ["merge", "update"] and env.log[-1] == ("destroy", "8")
     assert env.log[0] == ("merge", ["8"], "7")
     assert env.library["7"]["details"] == "Hi" and "8" not in env.library
 
@@ -142,7 +143,7 @@ async def test_failed_library_merge_deletes_nothing(env, failing):
     env.save_result(performer(A), performer("local:8", local_performer_id="8"))
     setattr(env.stash, failing, AsyncMock(side_effect=RuntimeError("Stash is down")))
     with pytest.raises(HTTPException) as e:
-        await merge(A, "local:8", confirm_library_merge=True)
+        await merge(A, "local:8", confirm_remove=["8"])
     assert e.value.status_code == 502
     assert set(env.library) == {"7", "8"} and env.db.get_performer_links() == []
 
@@ -244,7 +245,7 @@ async def test_removal_separates_performers_that_were_both_in_the_library(env):
     env.library.update({"7": library("7", [A]), "8": library("8", [F])})
     env.save_result(performer(A), performer("local:8", local_performer_id="8"))
 
-    await merge(A, "local:8", confirm_library_merge=True)
+    await merge(A, "local:8", confirm_remove=["8"])
     assert [s["stash_id"] for s in env.library["7"]["stash_ids"]] == ["a", "f"]
     [group] = (await plr.list_links())["groups"]
     await plr.remove(plr.RemoveRequest(group_id=group["group_id"]))
@@ -270,7 +271,7 @@ async def test_performer_is_not_deleted_if_its_photo_could_not_be_kept(env):
 
     env.stash.update_performer = update
     with patch.object(plr, "_photo_data_uri", AsyncMock(return_value="data:,x")), pytest.raises(HTTPException) as e:
-        await merge(A, "local:8", confirm_library_merge=True)
+        await merge(A, "local:8", confirm_remove=["8"])
     assert e.value.status_code == 502 and "8" in env.library
 
 
@@ -295,3 +296,98 @@ async def test_two_stashdb_ids_are_refused_with_an_outdated_library_id(env):
     with pytest.raises(HTTPException) as e:
         await merge(A, F)
     assert e.value.status_code == 409
+
+
+async def _remove_all():
+    for group in (await plr.list_links())["groups"]:
+        await plr.remove(plr.RemoveRequest(group_id=group["group_id"]))
+
+
+def _ids(p):
+    return [s["stash_id"] for s in p["stash_ids"]]
+
+
+async def test_removal_after_merging_into_another_performer_leaves_their_own_ids(env):
+    env.library["7"] = library("7")
+    env.save_result(performer("local:7", local_performer_id="7"), performer(F), performer(B),
+                    performer("local:8", local_performer_id="8"))
+    await merge("local:7", F, B)
+    env.library["8"] = library("8", [F], urls=["https://of.com/b"])
+    await merge("local:8", "local:7", confirm_remove=["7"])
+    await _remove_all()
+    assert _ids(env.library["8"]) == ["f"] and "https://of.com/b" in env.library["8"]["urls"]
+
+
+async def test_failed_deletion_keeps_the_merge_and_says_so(env):
+    env.library.update({"7": library("7", [A]), "8": library("8", [F])})
+    env.save_result(performer(A), performer("local:8", local_performer_id="8"))
+    env.stash.destroy_performer = AsyncMock(side_effect=RuntimeError("no"))
+    result = await merge(A, "local:8", confirm_remove=["8"])
+    assert result["success"] and result["not_deleted"] == ["Library 8"]
+    await _remove_all()
+    assert _ids(env.library["7"]) == ["a"]
+
+
+@pytest.mark.parametrize("error", [RuntimeError("bad date"), httpx.ReadTimeout("")])
+async def test_source_data_that_stash_refuses_does_not_block_the_merge(env, error):
+    env.library.update({"7": library("7", [A]), "8": library("8", [F], details="Hi")})
+    env.save_result(performer(A), performer("local:8", local_performer_id="8"), performer(B))
+    update = env.stash.update_performer
+
+    async def refuse_remote(id_, **fields):
+        if "birthdate" in fields:
+            raise error
+        await update(id_, **fields)
+
+    env.stash.update_performer = refuse_remote
+    result = await merge(A, "local:8", B, confirm_remove=["8"])
+    assert result["success"] and set(result["missing_sources"]) >= {"stashdb.org", "pornbox"}
+    assert "8" not in env.library and env.library["7"]["details"] == "Hi"
+    await _remove_all()
+    assert _ids(env.library["7"]) == ["a"]
+
+
+async def test_confirmation_names_what_is_lost_and_who_is_deleted(env):
+    env.library.update({"7": library("7", [A], details="Mine", country="US"),
+                        "8": library("8", details="Other", country="US", birthdate="1990-01-01")})
+    env.save_result(performer(A), performer("local:8", local_performer_id="8"))
+    for confirmed in ([], ["9"]):
+        result = await merge(A, "local:8", confirm_remove=confirmed)
+        assert result["needs_confirmation"] and result["remove"] == [
+            {"id": "8", "name": "Library 8", "lost": ["details", "photo"]}]
+
+
+async def test_every_stashdb_id_of_a_library_performer_counts(env):
+    env.library["7"] = library("7", [A2, A])
+    env.save_result(performer(A), performer(B, local_performer_id="7"))
+    assert (await merge(A, B))["success"]
+
+
+async def test_dataset_knowledge_newer_than_the_scan_blocks_a_wrong_merge(env):
+    env.save_result(performer(A), performer(F))
+    with patch("identification_router._recognizer", MagicMock(dataset_link_index={F: [A2], A2: [F]})), \
+         pytest.raises(HTTPException) as e:
+        await merge(A, F)
+    assert e.value.status_code == 409
+
+
+async def test_deleted_library_main_is_replaced_for_good(env):
+    env.library["12"] = library("12")
+    env.save_result(performer("local:12", local_performer_id="12"), performer(B))
+    await merge("local:12", B)
+    env.library.clear()
+    await plr.view_candidates(env.db, plr.gallery_candidates(env.db, "1"))
+    env.library["13"] = library("13")
+    await plr.apply(plr.ApplyRequest(performer_id="13", key=B))
+    assert env.db.get_performer_links()[0]["universal_id"] == B
+
+
+async def test_stash_being_down_is_reported_readably(env):
+    env.save_result(performer(A), performer(B))
+    with patch.object(plr, "load_library_performer", AsyncMock(side_effect=httpx.ConnectError("refused"))), \
+         patch.object(plr, "_find_linked_entity_by_stash_id", AsyncMock(side_effect=httpx.ConnectError("refused"))):
+        for call in (merge(A, B), plr.compare(plr.CompareRequest(gallery_id="1", keys=[A, B])),
+                     plr.photo(plr.PhotoRequest(performer_id="7", image_id="1", face_performer_id="a"))):
+            with pytest.raises(HTTPException) as e:
+                await call
+            assert e.value.status_code == 502 and "Stash" in e.value.detail

@@ -145,6 +145,14 @@ class TestTier2Identity:
         must_rematch, safe = scenes_needing_rematch(rec_db, [fp])
         assert must_rematch == {1}
 
+    def test_scene_referencing_the_main_record_of_a_merged_uid_is_forced_to_rematch(self, rec_db):
+        rec_db.set_dirty_tracking_marker_if_unset("2026.09.10")
+        fp = _make_fingerprint(rec_db, 1, "2026.09.10", total_faces=1)
+        _seed_match(rec_db, fp["id"], "stashdb.org:abc")
+        rec_db.save_performer_link_group([{"key": "stashdb.org:abc"}, {"key": "pornbox:9"}], "stashdb.org:abc", None)
+        rec_db.record_dirty_universal_id("pornbox:9", "needs_rematch", "2026.09.15")
+        assert scenes_needing_rematch(rec_db, [fp])[0] == {1}
+
     def test_scene_referencing_an_unrelated_uid_is_unaffected(self, rec_db):
         rec_db.set_dirty_tracking_marker_if_unset("2026.09.10")
         fp = _make_fingerprint(rec_db, 1, "2026.09.10", total_faces=0)

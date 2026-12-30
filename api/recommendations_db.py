@@ -1035,6 +1035,15 @@ class RecommendationsDB:
 
         if from_version < 28:
             conn.executescript(PERFORMER_LINK_SCHEMA)
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'recommendations'").fetchone():
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO gallery_dismissals (gallery_id, universal_id)
+                    SELECT r.target_id, json_extract(c.value, '$.key')
+                    FROM recommendations r, json_each(r.details, '$.candidates') c
+                    WHERE r.type = 'gallery_face_match' AND json_extract(c.value, '$.status') = 'dismissed'
+                    """
+                )
             conn.execute("UPDATE schema_version SET version = 28")
 
     @contextmanager
@@ -3204,10 +3213,19 @@ class RecommendationsDB:
                 [(r["key"], group_id, json.dumps({f: r.get(f) for f in RECORD_FIELDS})) for r in records],
             )
             conn.execute(
-                "UPDATE performer_links SET is_main = (universal_id = ?), local_performer_id = ? WHERE group_id = ?",
+                """
+                UPDATE performer_links SET is_main = (universal_id = ?1), local_performer_id = ?2,
+                    added = CASE WHEN local_performer_id IS ?2 THEN added ELSE '{}' END
+                WHERE group_id = ?3
+                """,
                 (main_id, local_performer_id, group_id),
             )
         return group_id
+
+    def set_performer_link_main(self, group_id: int, universal_id: str) -> None:
+        with self._connection() as conn:
+            conn.execute(
+                "UPDATE performer_links SET is_main = (universal_id = ?) WHERE group_id = ?", (universal_id, group_id))
 
     def set_performer_link_local(self, group_id: int, performer_id: Optional[str]) -> None:
         """Remember which library performer a group belongs to. What was added to an earlier one is of no use then."""
