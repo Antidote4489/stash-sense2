@@ -283,6 +283,11 @@ def save_image_fingerprints(
                 if result.matches:
                     best = result.matches[0]
                     bbox = result.face.bbox  # dict with x, y, w, h in pixels
+                    if bbox.get("rotation_applied"):
+                        # found on a rotated copy; the image itself is what gets shown later
+                        from scene_matcher import _derotate_bbox
+                        if box := _derotate_bbox(bbox, img_w, img_h):
+                            bbox = {"x": box["x"], "y": box["y"], "w": box["width"], "h": box["height"]}
                     faces.append((
                         best.stashdb_id, max(0.0, min(1.0, 1.0 - best.combined_score)), best.combined_score,
                         bbox["x"] / img_w if img_w else 0, bbox["y"] / img_h if img_h else 0,

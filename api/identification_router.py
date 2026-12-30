@@ -52,6 +52,7 @@ from recommendations_router import (
     dismiss_in_gallery,
     gallery_dismissals,
     get_rec_db,
+    get_stash_client,
     save_scene_fingerprint,
     save_image_fingerprints,
     get_scene_signal_cache,
@@ -790,6 +791,57 @@ async def _performers_to_show(db, gallery_id: str, performers: list[dict]) -> li
     return [
         {**c, "performer_id": c["stashdb_id"], "linked_universal_ids": c["linked_universal_ids"] or []} for c in combined
     ]
+
+
+def spread(items: list, count: int = 4) -> list:
+    """`count` evenly spaced items, always with the first and the last."""
+    if len(items) <= count:
+        return list(items)
+    return [items[round(i * (len(items) - 1) / (count - 1))] for i in range(count)]
+
+
+@router.get("/identify/gallery/{gallery_id}/faces")
+async def gallery_faces(gallery_id: str, performer_id: list[str] = Query(description="Every record of the person")):
+    """A few faces of one performer in this gallery, from the best to the worst match: the bad ones reveal a mix-up."""
+    gallery = await get_stash_client().get_gallery_by_id(gallery_id)
+    if not gallery:
+        raise HTTPException(status_code=404, detail="Gallery not found")
+    faces = get_rec_db().get_performer_faces([str(img["id"]) for img in gallery["images"]], performer_id)
+    return {"faces": [
+        {"image_id": f["image_id"], "performer_id": f["performer_id"],
+         "confidence": max(0.0, min(1.0, 1.0 - (f["distance"] if f["distance"] is not None else 1.0)))}
+        for f in spread(faces)
+    ]}
+
+
+_FACE_CROP_SIZE = 256
+_face_crop_slots = asyncio.Semaphore(2)  # originals can be huge
+
+
+@router.get("/gallery-face-crop/{image_id}/{performer_id}")
+async def gallery_face_crop(image_id: str, performer_id: str):
+    """The face a performer was recognized by in an image, cut out of the original."""
+    face = next(iter(get_rec_db().get_performer_faces([image_id], [performer_id])), None)
+    image = await get_stash_client().get_image_by_id(image_id) if face else None
+    url = ((image or {}).get("paths") or {}).get("image")
+    if not url:
+        raise HTTPException(status_code=404, detail="Face not found")
+
+    def crop(data: bytes) -> bytes:
+        img = Image.fromarray(load_image(data, SCAN_MAX_SIDE))  # the same size as in the scan
+        sub = _crop_face(img, face["bbox_x"] * img.width, face["bbox_y"] * img.height,
+                         face["bbox_w"] * img.width, face["bbox_h"] * img.height)
+        sub.thumbnail((_FACE_CROP_SIZE, _FACE_CROP_SIZE))
+        buf = io.BytesIO()
+        sub.save(buf, format="JPEG", quality=85)
+        return buf.getvalue()
+
+    async with _face_crop_slots:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.get(url, headers={"ApiKey": _stash_api_key} if _stash_api_key else {})
+            resp.raise_for_status()
+        content = await asyncio.to_thread(crop, resp.content)
+    return Response(content=content, media_type="image/jpeg")
 
 
 class GalleryDismissRequest(BaseModel):
@@ -2124,6 +2176,16 @@ async def get_scene_identify_progress(scene_id: str):
     return SceneIdentifyProgressResponse(stage=entry["stage"], updated_at=entry["updated_at"])
 
 
+def _crop_face(img: Image.Image, x: float, y: float, w: float, h: float) -> Image.Image:
+    cx, cy = x + w / 2, y + h / 2
+    margin = 0.3
+    final_w, final_h = w * (1 + margin), h * (1 + margin)
+    return img.crop((  # PIL pads an out-of-bounds crop with black
+        round(cx - final_w / 2), round(cy - final_h / 2),
+        round(cx + final_w / 2), round(cy + final_h / 2),
+    ))
+
+
 @router.get("/local-performer-crop/{performer_id}")
 async def local_performer_crop(performer_id: int):
     """Tightly-cropped (bbox + margin) preview of a local Stash performer's
@@ -2173,15 +2235,7 @@ async def local_performer_crop(performer_id: int):
         if rotation_applied:
             img = img.rotate(rotation_applied, expand=True, resample=Image.BICUBIC)
 
-        x, y, w, h = bbox["x"], bbox["y"], bbox["w"], bbox["h"]
-        cx, cy = x + w / 2, y + h / 2
-        margin = 0.3
-        final_w, final_h = w * (1 + margin), h * (1 + margin)
-        crop_box = (
-            round(cx - final_w / 2), round(cy - final_h / 2),
-            round(cx + final_w / 2), round(cy + final_h / 2),
-        )
-        sub = img.crop(crop_box)  # PIL pads an out-of-bounds crop with black
+        sub = _crop_face(img, bbox["x"], bbox["y"], bbox["w"], bbox["h"])
         buf = io.BytesIO()
         sub.save(buf, format="JPEG", quality=85)
         return Response(content=buf.getvalue(), media_type="image/jpeg")

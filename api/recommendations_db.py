@@ -3137,6 +3137,26 @@ class RecommendationsDB:
                 [(image_id, *face) for image_id, _, faces in images for face in faces],
             )
 
+    def get_performer_faces(self, image_ids: list[str], performer_ids: list[str]) -> list[dict]:
+        """Where these performers were found in these images, the best match first, one per image."""
+        rows = []
+        with self._connection() as conn:
+            marks = ",".join("?" * len(performer_ids))
+            for i in range(0, len(image_ids), 500):
+                part = image_ids[i:i + 500]
+                rows += conn.execute(
+                    f"""
+                    SELECT stash_image_id AS image_id, performer_id, distance, bbox_x, bbox_y, bbox_w, bbox_h
+                    FROM image_fingerprint_faces
+                    WHERE performer_id IN ({marks}) AND stash_image_id IN ({",".join("?" * len(part))})
+                    """,
+                    [*performer_ids, *part],
+                ).fetchall()
+        faces: dict[str, dict] = {}
+        for row in sorted(rows, key=lambda r: r["distance"] if r["distance"] is not None else 1.0):
+            faces.setdefault(row["image_id"], dict(row))
+        return list(faces.values())
+
     def get_gallery_result(self, gallery_id: str) -> tuple[Optional[dict], Optional[str]]:
         """Latest identification result of a gallery and when it finished (UTC)."""
         with self._connection() as conn:
