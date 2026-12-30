@@ -2903,6 +2903,7 @@
           // Only for a match of the library itself; otherwise the source's id would be taken for a StashDB one
           if (galEndpoint !== 'local') match.local_performer_id = null;
           const dismissed = performer.status === 'dismissed';
+          const photo = SS.PerformerMerge.photoUrl(performer);
           const alreadyTagged = localPerformer && taggedIds.has(String(localPerformer.id));
           if (dismissed) personDiv.classList.add('ss-person-dismissed');
           else if (!alreadyTagged) personDiv.dataset.mergeKey = performer.key;
@@ -2919,7 +2920,7 @@
             </div>
             <div class="ss-match">
               <div class="ss-match-image">
-                ${performer.image_url ? `<img src="${SS.thumbnailUrl(performer.image_url)}" alt="${esc(performer.name)}" loading="lazy" onload="if(this.naturalWidth>this.naturalHeight)this.parentElement.classList.add('ss-thumb-landscape')" onerror="window.StashSense.imgFallback(this,'performer')" />` : `<img src="${SS.fallbackIconUri('performer')}" alt="" />`}
+                ${photo ? `<img src="${esc(SS.thumbnailUrl(photo))}" alt="${esc(performer.name)}" loading="lazy" onload="if(this.naturalWidth>this.naturalHeight)this.parentElement.classList.add('ss-thumb-landscape')" onerror="window.StashSense.imgFallback(this,'performer')" />` : `<img src="${SS.fallbackIconUri('performer')}" alt="" />`}
               </div>
               <div class="ss-match-info">
                 <div class="ss-confidence ${confidenceClass}">${confidence}% match</div>
@@ -2928,7 +2929,7 @@
                   ${this._matchLinksHtml(match, galStashboxUrl, galEndpoint, localPerformer)}
                 </div>
                 ${SS.PerformerMerge.mergedHtml(performer)}
-                ${SS.PerformerMerge.facesHtml(performer.member_ids?.length ? performer.member_ids : [performer.performer_id])}
+                ${SS.PerformerMerge.matchFacesHtml(performer, performer.member_ids?.length ? performer.member_ids : [performer.performer_id], !dismissed && !alreadyTagged)}
                 ${dismissed ? `
                 <div class="ss-match-buttons"><button type="button" class="ss-btn ss-btn-tiny ss-btn-secondary ss-gallery-dismiss-btn" data-key="${esc(performer.key)}">Undismiss</button></div>
                 ` : alreadyTagged ? `
@@ -3032,6 +3033,7 @@
           // so per-image tagging below always mutates directly.
           const staged = !!this._findSaveButton();
           if (btn.dataset.mergedKey) await SS.PerformerMerge.applyLinks(performerId, btn.dataset.mergedKey);
+          await SS.PerformerMerge.applyPhoto(targetGalleryId, btn.closest('.ss-person').dataset.mergeKey, performerId);
           const success = staged
             ? await this._selectPerformerInPendingForm(performerId, { name: performerName, stashdbId })
             : await this.addPerformerToGallery(targetGalleryId, performerId);

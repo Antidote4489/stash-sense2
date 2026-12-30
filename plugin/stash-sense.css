@@ -5018,6 +5018,29 @@ a.ss-detail-entity-link:hover {
   display: block;
 }
 
+.ss-face-choice {
+  flex: 0 1 72px;
+  min-width: 0;
+}
+
+.ss-face-choice .ss-face-slot {
+  display: block;
+}
+
+.ss-face-choice label {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  margin: 4px 0 0;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.ss-face-choice:has(input:checked) .ss-face-slot {
+  outline: 2px solid var(--bs-primary, #0d6efd);
+}
+
 a.ss-face-slot:hover,
 a.ss-face-slot:focus-visible {
   outline: 2px solid var(--bs-primary, #0d6efd);

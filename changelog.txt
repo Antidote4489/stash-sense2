@@ -3,7 +3,7 @@
 ### 0.55.0 (sidecar)
 - Feature: matches from different sources can be merged into one performer. The connection is remembered for every later
   scan, and missing details, links and aliases are filled in from the other sources.
-- Feature: face pictures of each performer found in a gallery.
+- Feature: face pictures of each performer found in a gallery, also as their photo if no source has one.
 - Improvement: dismissing a performer of a gallery is remembered for that gallery, wherever it was dismissed.
 - Fix: the stored position of tilted faces in images was wrong. Galleries scanned before need a new scan for this.
 
@@ -11,6 +11,7 @@
 - Feature: "Same person..." on gallery matches compares and merges them, in the recommendations and in the window of the
   gallery button (now requires sidecar v0.55.0+).
 - Feature: every gallery match shows some of its faces from that gallery, and the gallery window can dismiss matches.
+- Feature: if no source has a photo of a performer, one of the faces from the gallery can be used.
 - Feature: a "Merged performers" tab lists your merges and can remove a connection for new matches.
 - Fix: a quote in a performer's name could break the page.
 

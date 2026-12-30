@@ -815,12 +815,21 @@ async def gallery_faces(gallery_id: str, performer_id: list[str] = Query(descrip
 
 
 _FACE_CROP_SIZE = 256
+_PORTRAIT_SIZE = 1200
 _face_crop_slots = asyncio.Semaphore(2)  # originals can be huge
 
 
-@router.get("/gallery-face-crop/{image_id}/{performer_id}")
-async def gallery_face_crop(image_id: str, performer_id: str):
-    """The face a performer was recognized by in an image, cut out of the original."""
+def portrait_box(size: tuple[int, int], x: float, y: float, w: float, h: float) -> tuple[int, int, int, int]:
+    """A 2:3 box for a profile photo: head and shoulders around a face, moved or shrunk to stay inside the image."""
+    height = min(3 * max(w, h), size[1], size[0] * 1.5)
+    width = height * 2 / 3
+    left = min(max(x + w / 2 - width / 2, 0), size[0] - width)
+    top = min(max(y + h / 2 - 0.4 * height, 0), size[1] - height)
+    return round(left), round(top), round(left + width), round(top + height)
+
+
+async def face_picture(image_id: str, performer_id: str, portrait: bool = False) -> bytes:
+    """JPEG of the face a performer was recognized by in an image: a small close-up, or a photo for their profile."""
     face = next(iter(get_rec_db().get_performer_faces([image_id], [performer_id])), None)
     image = await get_stash_client().get_image_by_id(image_id) if face else None
     url = ((image or {}).get("paths") or {}).get("image")
@@ -829,19 +838,25 @@ async def gallery_face_crop(image_id: str, performer_id: str):
 
     def crop(data: bytes) -> bytes:
         img = Image.fromarray(load_image(data, SCAN_MAX_SIDE))  # the same size as in the scan
-        sub = _crop_face(img, face["bbox_x"] * img.width, face["bbox_y"] * img.height,
-                         face["bbox_w"] * img.width, face["bbox_h"] * img.height)
-        sub.thumbnail((_FACE_CROP_SIZE, _FACE_CROP_SIZE))
+        box = (face["bbox_x"] * img.width, face["bbox_y"] * img.height,
+               face["bbox_w"] * img.width, face["bbox_h"] * img.height)
+        sub = img.crop(portrait_box(img.size, *box)) if portrait else _crop_face(img, *box)
+        side = _PORTRAIT_SIZE if portrait else _FACE_CROP_SIZE
+        sub.thumbnail((side, side))
         buf = io.BytesIO()
-        sub.save(buf, format="JPEG", quality=85)
+        sub.save(buf, format="JPEG", quality=90 if portrait else 85)
         return buf.getvalue()
 
     async with _face_crop_slots:
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.get(url, headers={"ApiKey": _stash_api_key} if _stash_api_key else {})
             resp.raise_for_status()
-        content = await asyncio.to_thread(crop, resp.content)
-    return Response(content=content, media_type="image/jpeg")
+        return await asyncio.to_thread(crop, resp.content)
+
+
+@router.get("/gallery-face-crop/{image_id}/{performer_id}")
+async def gallery_face_crop(image_id: str, performer_id: str):
+    return Response(content=await face_picture(image_id, performer_id), media_type="image/jpeg")
 
 
 class GalleryDismissRequest(BaseModel):

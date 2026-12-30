@@ -91,3 +91,19 @@ def test_position_of_a_tilted_face_refers_to_the_original_image(tmp_path):
         rr.save_image_fingerprints("1", [("1", (500, 1000), [SimpleNamespace(face=face, matches=[match])])])
     [row] = db.get_performer_faces(["1"], ["a"])
     assert [round(row[f"bbox_{k}"], 2) for k in "xywh"] == [0.6, 0.4, 0.1, 0.2]
+
+
+async def test_profile_photo_is_a_portrait_inside_the_image(stash):
+    photo = Image.open(io.BytesIO(await ident.face_picture("1", "a", portrait=True)))
+    # The face is 100x100 at (600, 200) of 1000x500: 200x300 with it in the upper half
+    assert photo.size == (200, 300)
+    r, g, b = photo.getpixel((100, 120))
+    assert r > 200 and g < 60 and b < 60
+
+
+def test_portrait_box_stays_in_the_image_and_keeps_its_shape():
+    assert ident.portrait_box((1000, 500), 600, 200, 100, 100) == (550, 130, 750, 430)
+    assert ident.portrait_box((1000, 500), 0, 0, 100, 100) == (0, 0, 200, 300)
+    assert ident.portrait_box((1000, 500), 900, 400, 100, 100) == (800, 200, 1000, 500)
+    # A face as large as the image
+    assert ident.portrait_box((400, 300), 0, 0, 400, 300) == (100, 0, 300, 300)

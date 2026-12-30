@@ -6802,6 +6802,7 @@
 
     const candidateHtml = (c, i) => {
       const undecided = c.status === 'pending';
+      const photo = SS.PerformerMerge.photoUrl(c);
       // A library performer found through another source than StashDB: link both, instead of
       // taking that source's id for a StashDB one
       const viaSource = c.local_performer_id && c.endpoint !== 'local' && c.endpoint !== 'stashdb.org';
@@ -6821,8 +6822,8 @@
         <div class="ss-sfm-person-column"${isPending && undecided ? ` data-merge-key="${escapeHtml(c.key)}"` : ''}>
           <div class="ss-sfm-candidate${undecided ? '' : ' ss-sfm-candidate-inactive'}">
             <div class="ss-sfm-candidate-thumb">
-              ${c.image_url
-                ? `<img src="${escapeHtml(SS.thumbnailUrl(c.image_url))}" alt="${escapeHtml(c.name || '')}" loading="lazy" onload="if(this.naturalWidth>this.naturalHeight)this.parentElement.classList.add('ss-thumb-landscape')" onerror="window.StashSense.imgFallback(this,'performer')" />`
+              ${photo
+                ? `<img src="${escapeHtml(SS.thumbnailUrl(photo))}" alt="${escapeHtml(c.name || '')}" loading="lazy" onload="if(this.naturalWidth>this.naturalHeight)this.parentElement.classList.add('ss-thumb-landscape')" onerror="window.StashSense.imgFallback(this,'performer')" />`
                 : `<img src="${SS.fallbackIconUri('performer')}" alt="" />`
               }
             </div>
@@ -6834,7 +6835,7 @@
             </div>
             ${linksHtml ? `<div class="ss-sfm-candidate-links">${linksHtml}</div>` : ''}
             ${SS.PerformerMerge.mergedHtml(c)}
-            ${SS.PerformerMerge.facesHtml(c.member_ids || [c.stashdb_id])}
+            ${SS.PerformerMerge.matchFacesHtml(c, c.member_ids || [c.stashdb_id], isPending && undecided)}
             <div class="ss-match-buttons">${buttons}</div>
           </div>
         </div>
@@ -6912,6 +6913,9 @@
       }
       if (result.success === false) throw new Error(result.detail || 'The performers could not be added.');
       SS.PerformerMerge.reportMissing(result.missing_sources);
+      for (const c of chosen) {
+        await SS.PerformerMerge.applyPhoto(galleryId, c.key, result.local_performer_ids?.[c.key]);
+      }
       showToast(`Added ${chosen.map(c => c.name).join(', ')}`, 'success');
       chosen.forEach(c => {
         c.status = 'accepted';

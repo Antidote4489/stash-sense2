@@ -211,3 +211,18 @@ async def test_unknown_keys_are_refused(env):
     with pytest.raises(HTTPException) as e:
         await merge(A, B, main=F)
     assert e.value.status_code == 422
+
+
+async def test_gallery_photo_is_only_used_when_there_is_none(env):
+    env.library["7"] = library("7", image_path="http://stash/performer/7/image?t=1&default=true")
+    env.library["8"] = library("8")
+    request = {"image_id": "1", "face_performer_id": "a"}
+    with patch("identification_router.face_picture", AsyncMock(return_value=b"jpg")) as picture:
+        assert await plr.photo(plr.PhotoRequest(performer_id="7", **request)) == {"success": True, "changed": True}
+        assert env.log == [("update", "7", {"image": "data:image/jpeg;base64,anBn"})]
+        assert await plr.photo(plr.PhotoRequest(performer_id="8", **request)) == {"success": True, "changed": False}
+        assert len(env.log) == 1
+        picture.assert_awaited_once_with("1", "a", portrait=True)
+        with pytest.raises(HTTPException) as e:
+            await plr.photo(plr.PhotoRequest(performer_id="9", **request))
+        assert e.value.status_code == 404

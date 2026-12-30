@@ -61,9 +61,22 @@
     return loaded.get(key);
   }
 
+  // Faces chosen as the photo of a performer no source has one of: `gallery|match key` -> face
+  const photos = new Map();
+
+  /** The photo of a match, from whichever of its merged sources has one. */
+  function photoUrl(candidate) {
+    return [candidate, ...(candidate.merged || [])].map(c => c.image_url).find(url => url && !url.includes('default=true'));
+  }
+
+  /** The pictures of a match, to choose its photo from if it is still undecided and no source has one. */
+  function matchFacesHtml(candidate, ids, undecided) {
+    return facesHtml(ids, undecided && !photoUrl(candidate) ? candidate.key : null);
+  }
+
   /** Placeholder for the pictures of one match; `ids` are its member_ids. Filled in by loadFaces(). */
-  function facesHtml(ids) {
-    return `<div class="ss-face-strip" data-face-ids="${esc(JSON.stringify(ids || []))}">${'<span class="ss-face-slot"></span>'.repeat(4)}</div>`;
+  function facesHtml(ids, photoKey = null) {
+    return `<div class="ss-face-strip" ${photoKey ? `data-photo-key="${esc(photoKey)}" ` : ''}data-face-ids="${esc(JSON.stringify(ids || []))}">${'<span class="ss-face-slot"></span>'.repeat(4)}</div>`;
   }
 
   async function fillStrip(strip, galleryId) {
@@ -74,8 +87,11 @@
         : { faces: [] };
       strip.innerHTML = faces.map(f => {
         const title = `${Math.round(f.confidence * 100)}% match, open the image`;
-        return `<a class="ss-face-slot" href="/images/${encodeURIComponent(f.image_id)}" target="_blank" rel="noopener" title="${title}" aria-label="${title}"></a>`;
+        const link = `<a class="ss-face-slot" href="/images/${encodeURIComponent(f.image_id)}" target="_blank" rel="noopener" title="${title}" aria-label="${title}"></a>`;
+        return strip.dataset.photoKey
+          ? `<div class="ss-face-choice">${link}<label><input type="checkbox" /> Use</label></div>` : link;
       }).join('');
+      if (strip.dataset.photoKey) offerPhotos(strip, faces, `${galleryId}|${strip.dataset.photoKey}`);
       strip.hidden = !faces.length;
       const slots = Array.from(strip.children);
       await Promise.all(faces.map(async (f, i) => {
@@ -85,15 +101,46 @@
           const img = document.createElement('img');
           img.src = src;
           img.alt = '';
-          slots[i].appendChild(img);
+          (slots[i].querySelector('a') || slots[i]).appendChild(img);
         } catch (e) {
           slots[i].remove();
           strip.hidden = !strip.children.length;
+          if (strip.hidden) strip.previousElementSibling?.matches('.ss-photo-hint') && strip.previousElementSibling.remove();
         }
       }));
     } catch (e) {
       console.error(`[${SS.PLUGIN_NAME}] Could not load the pictures of a match:`, e);
       strip.hidden = true;
+    }
+  }
+
+  function offerPhotos(strip, faces, photoKey) {
+    if (!faces.length) return;
+    strip.insertAdjacentHTML('beforebegin', '<div class="ss-merge-hint ss-photo-hint">No source has a photo. Use one of these?</div>');
+    const boxes = Array.from(strip.querySelectorAll('input'));
+    boxes.forEach((box, i) => {
+      const { image_id: imageId, performer_id: id } = faces[i];
+      const saved = photos.get(photoKey);
+      box.checked = saved?.image_id === imageId && saved?.face_performer_id === id;
+      box.addEventListener('change', () => {
+        boxes.forEach(other => { if (other !== box) other.checked = false; });
+        if (box.checked) photos.set(photoKey, { image_id: imageId, face_performer_id: id });
+        else photos.delete(photoKey);
+      });
+    });
+  }
+
+  /** Give a performer that was just added the photo chosen for their match, if any. They are added either way. */
+  async function applyPhoto(galleryId, key, performerId) {
+    const face = photos.get(`${galleryId}|${key}`);
+    if (!face || !performerId) return;
+    try {
+      const { changed } = await apiCall('performer_links_photo', { performer_id: String(performerId), ...face });
+      photos.delete(`${galleryId}|${key}`);
+      if (!changed) SS.showToast?.('The performer already has a photo, so it was kept.', 'info', 6000);
+    } catch (e) {
+      console.error(`[${SS.PLUGIN_NAME}] Could not set the photo of performer ${performerId}:`, e);
+      SS.showToast?.(`Added, but the photo could not be set: ${e.message}`, 'error', 8000);
     }
   }
 
@@ -449,5 +496,7 @@
   });
   if (SS.getRoute().type === 'plugin') setTimeout(injectTab, 900);
 
-  SS.PerformerMerge = { facesHtml, loadFaces, mergedHtml, buttonHtml, start, applyLinks, reportMissing };
+  SS.PerformerMerge = {
+    matchFacesHtml, photoUrl, loadFaces, mergedHtml, buttonHtml, start, applyLinks, applyPhoto, reportMissing,
+  };
 })();

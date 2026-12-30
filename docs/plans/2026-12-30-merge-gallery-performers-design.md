@@ -99,3 +99,9 @@ recommendations overview in both directions.
 - Library merge: a failed step never deletes a performer.
 - Galleries: combining, accepting and dismissing a combined match; dismissals survive a rescan.
 - Both gallery views checked in a browser.
+
+## Addition: a photo from the gallery
+
+If no source of an undecided match has a photo, its face pictures can be ticked ("Use"). After the performer was added,
+the sidecar cuts a portrait out of the original image and sets it, unless the performer already has a photo
+(`POST /performer-links/photo`).

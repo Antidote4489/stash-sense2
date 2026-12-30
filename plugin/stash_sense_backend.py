@@ -83,8 +83,10 @@ def main():
             timeout=60)
     elif mode == "performer_links_list":
         result = sidecar_get(sidecar_url, "/performer-links")
-    elif mode in ("performer_links_compare", "performer_links_merge", "performer_links_apply", "performer_links_remove"):
-        fields = ("gallery_id", "keys", "main_key", "confirm_library_merge", "performer_id", "key", "group_id")
+    elif mode in ("performer_links_compare", "performer_links_merge", "performer_links_apply", "performer_links_photo",
+                  "performer_links_remove"):
+        fields = ("gallery_id", "keys", "main_key", "confirm_library_merge", "performer_id", "key", "group_id",
+                  "image_id", "face_performer_id")
         result = sidecar_post(
             sidecar_url, f"/performer-links/{mode.rsplit('_', 1)[1]}", {f: args[f] for f in fields if f in args},
             timeout=300,  # moving a performer's content can take a while

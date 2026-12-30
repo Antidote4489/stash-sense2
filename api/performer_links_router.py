@@ -44,6 +44,12 @@ class ApplyRequest(BaseModel):
     key: str
 
 
+class PhotoRequest(BaseModel):
+    performer_id: str
+    image_id: str
+    face_performer_id: str  # whose face in the image, as in /gallery-face-crop
+
+
 class RemoveRequest(BaseModel):
     group_id: int
 
@@ -368,6 +374,21 @@ async def apply(request: ApplyRequest):
         "success": True,
         "missing_sources": await apply_group(get_stash_client(), get_rec_db(), request.key, request.performer_id),
     }
+
+
+@router.post("/photo", dependencies=[Depends(user_is_waiting)])
+async def photo(request: PhotoRequest):
+    """Use a face from a gallery as a library performer's photo, unless they have one."""
+    from identification_router import face_picture
+    stash = get_stash_client()
+    performer = await load_library_performer(stash, request.performer_id)
+    if not performer:
+        raise HTTPException(status_code=404, detail="Performer not found")
+    if has_photo(performer):
+        return {"success": True, "changed": False}
+    data = await face_picture(request.image_id, request.face_performer_id, portrait=True)
+    await stash.update_performer(performer["id"], image=f"data:image/jpeg;base64,{base64.b64encode(data).decode()}")
+    return {"success": True, "changed": True}
 
 
 @router.post("/remove", dependencies=[Depends(user_is_waiting)])
