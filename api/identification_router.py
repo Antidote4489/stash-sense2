@@ -46,7 +46,7 @@ from scene_matcher import (
 from stashbox_utils import _get_stashbox_client, _extract_endpoint
 from performer_disambiguation import get_disambiguation
 from sprite_parser import fetch_sprite_from_stash
-from analyzers.gallery_face_match import candidate_from_result
+from analyzers.gallery_face_match import candidate_from_result, refresh_pending
 from performer_links_router import view_candidates
 from recommendations_router import (
     dismiss_in_gallery,
@@ -961,7 +961,12 @@ async def identify_gallery_images(
         result = await _match_gallery_faces(request, found, stopping)
         # A stopped or completely failed scan must not replace an earlier good result
         if not (result.incomplete and stopping()) and (result.images_processed or not result.total_images):
-            get_rec_db().save_gallery_result(gallery_id, result.model_dump())
+            db = get_rec_db()
+            db.save_gallery_result(gallery_id, result.model_dump())
+            # Gallery Face Recommendations saves its own scans
+            rec = db.get_recommendation_for_target("gallery_face_match", "gallery", gallery_id) if scan.manual else None
+            if rec and rec.status == "pending":
+                refresh_pending(db, rec, result)
         return result
     finally:
         scan.running = False

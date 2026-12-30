@@ -4653,7 +4653,7 @@ async def _resolve_scene_face_match_performer_id(stash, rec: Recommendation, sel
     endpoint_domain = details.get("endpoint")
     stashdb_id = details.get("stashdb_id")
     name = details.get("name")
-    if not endpoint_domain or not stashdb_id or not name:
+    if not endpoint_domain or endpoint_domain == "local" or not stashdb_id or not name:
         raise HTTPException(
             status_code=422,
             detail=f"Recommendation {rec.id} is missing performer identity data",
@@ -4957,6 +4957,9 @@ def _close_gallery_face_match_if_decided(db: RecommendationsDB, rec: Recommendat
     if any(c["status"] == "pending" for c in rec.details["candidates"]):
         return "pending"
     if any(c["status"] == "accepted" for c in rec.details["candidates"]):
+        # From here on only the table counts, see gallery_dismissals
+        db.set_gallery_dismissed(
+            rec.target_id, [c["key"] for c in rec.details["candidates"] if c["status"] == "dismissed"], True)
         db.resolve_recommendation(rec.id, action="accepted")
         return "resolved"
     db.dismiss_recommendation(rec.id, reason="Every performer dismissed")
@@ -4971,7 +4974,7 @@ async def accept_gallery_face_matches(request: AcceptGalleryFaceMatchesRequest):
     stash = get_stash_client()
     db = get_rec_db()
     rec = _get_pending_gallery_face_match(db, request.recommendation_id)
-    from performer_links_router import apply_group, view_candidates
+    from performer_links_router import apply_group, require_same_person, view_candidates
     # What is stored stays per record; only the statuses are written back
     combined = await view_candidates(db, rec.details["candidates"])
     candidates = {s.key: c for s in request.selections if (c := find_candidate(combined, s.key, "pending"))}
@@ -4987,6 +4990,9 @@ async def accept_gallery_face_matches(request: AcceptGalleryFaceMatchesRequest):
     ambiguous: list[dict] = []
     for selection in selections:
         candidate = candidates[selection.key]
+        existing_id = candidate.get("local_performer_id") or selection.resolved_performer_id
+        if candidate["merged"] and existing_id:
+            await require_same_person(stash, db, candidate["key"], str(existing_id))
         try:
             performer_id = await _resolve_scene_face_match_performer_id(
                 stash, replace(rec, details=candidate), selection,
@@ -5050,7 +5056,7 @@ async def set_gallery_candidate_dismissed(request: SetGalleryCandidateDismissedR
 def gallery_dismissals(db: RecommendationsDB, gallery_id: str, rec: Optional[Recommendation]) -> set[str]:
     """The records dismissed for a gallery, in either view."""
     dismissed = db.get_gallery_dismissals(gallery_id)
-    if rec:
+    if rec and rec.status != "resolved":
         dismissed |= {c["key"] for c in rec.details["candidates"] if c["status"] == "dismissed"}
     return dismissed
 
@@ -5075,7 +5081,9 @@ def dismiss_in_gallery(db: RecommendationsDB, gallery_id: str, key: str, dismiss
     if rec.status == "dismissed":
         if dismissed:
             return "dismissed"
-        # Restoring one performer of a gallery that is dismissed as a whole
+        # Restoring one performer of a gallery that is dismissed as a whole. It may have been scanned again since.
+        accepted = {c["key"]: c for c in rec.details["candidates"] if c["status"] == "accepted"}
+        rec.details["candidates"] = [accepted.get(c["key"], c) for c in candidates]
         db.reopen_recommendation(rec.id, rec.details)
         db.undismiss(rec.type, rec.target_type, rec.target_id)
         left = db.get_gallery_dismissals(gallery_id)

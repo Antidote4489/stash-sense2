@@ -195,17 +195,18 @@ class StashClientUnified:
         """
         # Get destination performer info
         dest = await self.get_performer(destination_id)
-        dest_aliases = set(dest.get("alias_list") or [])
+        dest_aliases = list(dest.get("alias_list") or [])
+        # Stash refuses aliases that differ from the name or each other only in case
+        known = {n.lower() for n in (dest["name"], *dest_aliases)}
 
         for source_id in source_ids:
             source = await self.get_performer(source_id)
-            source_name = source.get("name", "")
-            source_aliases = source.get("alias_list") or []
 
             # Add source name and aliases to destination aliases
-            if source_name and source_name != dest["name"]:
-                dest_aliases.add(source_name)
-            dest_aliases.update(source_aliases)
+            for alias in (source.get("name"), *(source.get("alias_list") or [])):
+                if alias and alias.lower() not in known:
+                    known.add(alias.lower())
+                    dest_aliases.append(alias)
 
             # Reassign scenes
             scenes = await self.get_performer_scenes(source_id)
@@ -238,9 +239,8 @@ class StashClientUnified:
                     await self.update_gallery_performers(gallery["id"], new_performer_ids)
 
         # Update destination performer's aliases
-        dest_aliases.discard(dest["name"])
         if dest_aliases:
-            await self.update_performer_aliases(destination_id, list(dest_aliases))
+            await self.update_performer_aliases(destination_id, dest_aliases)
 
         return {"id": destination_id, "name": dest["name"]}
 

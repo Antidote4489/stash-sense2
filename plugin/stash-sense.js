@@ -2880,7 +2880,10 @@
         `;
 
         resultsDiv.querySelector('.ss-rescan-btn')
-          .addEventListener('click', () => this.showGalleryScan(modal, galleryId, true));
+          .addEventListener('click', () => {
+            SS.PerformerMerge.forgetFaces();
+            this.showGalleryScan(modal, galleryId, true);
+          });
 
         // A stored result can be older than what has been added since
         const gallery = await SS.getGallery(galleryId).catch(() => null);

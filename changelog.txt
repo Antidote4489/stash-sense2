@@ -5,6 +5,8 @@
   scan, and missing details, links and aliases are filled in from the other sources.
 - Feature: face pictures of each performer found in a gallery, also as their photo if no source has one.
 - Improvement: dismissing a performer of a gallery is remembered for that gallery, wherever it was dismissed.
+- Fix: merging two library performers failed halfway if their names or aliases differed only in upper and lower case.
+- Improvement: scanning a gallery again from its page also updates its open recommendation.
 - Fix: the stored position of tilted faces in images was wrong. Galleries scanned before need a new scan for this.
 
 ### 0.46.0 (plugin)

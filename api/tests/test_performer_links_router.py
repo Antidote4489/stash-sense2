@@ -49,7 +49,7 @@ def env(tmp_path):
     stash.update_performer, stash.merge_performers, stash.destroy_performer = update, merge, destroy
 
     async def load(_, id_):
-        return env.library.get(str(id_))
+        return dict(env.library[str(id_)]) if str(id_) in env.library else None
 
     async def linked(_, kind, endpoint, stash_id):
         return next((p for p in env.library.values() if {"endpoint": endpoint, "stash_id": stash_id} in p["stash_ids"]), None)
@@ -131,8 +131,8 @@ async def test_two_library_performers_need_confirmation(env):
     assert env.log == [] and env.db.get_performer_links() == []
 
     assert (await merge(A, "local:8", confirm_library_merge=True))["success"]
-    assert [entry[0] for entry in env.log][:3] == ["update", "merge", "destroy"]
-    assert env.log[1] == ("merge", ["8"], "7")
+    assert [entry[0] for entry in env.log][:3] == ["merge", "update", "destroy"]
+    assert env.log[0] == ("merge", ["8"], "7")
     assert env.library["7"]["details"] == "Hi" and "8" not in env.library
 
 
@@ -226,3 +226,72 @@ async def test_gallery_photo_is_only_used_when_there_is_none(env):
         with pytest.raises(HTTPException) as e:
             await plr.photo(plr.PhotoRequest(performer_id="9", **request))
         assert e.value.status_code == 404
+
+
+async def test_deleted_library_main_is_replaced_by_another_record(env):
+    """A card of the library itself can't be created again, its other sources can."""
+    env.library["12"] = library("12")
+    env.save_result(performer("local:12", local_performer_id="12"), performer(B), performer(F))
+    await merge("local:12", B, F)
+    env.library.clear()
+    for _ in range(2):
+        [card] = await plr.view_candidates(env.db, plr.gallery_candidates(env.db, "1"))
+        assert (card["key"], card["local_performer_id"]) == (F, None)
+        assert [r["key"] for r in card["merged"]] == [B]
+
+
+async def test_removal_separates_performers_that_were_both_in_the_library(env):
+    env.library.update({"7": library("7", [A]), "8": library("8", [F])})
+    env.save_result(performer(A), performer("local:8", local_performer_id="8"))
+
+    await merge(A, "local:8", confirm_library_merge=True)
+    assert [s["stash_id"] for s in env.library["7"]["stash_ids"]] == ["a", "f"]
+    [group] = (await plr.list_links())["groups"]
+    await plr.remove(plr.RemoveRequest(group_id=group["group_id"]))
+    assert [s["stash_id"] for s in env.library["7"]["stash_ids"]] == ["a"]
+
+
+async def test_merged_match_is_not_applied_to_someone_else_on_stashdb(env):
+    env.save_result(performer(A), performer(B))
+    await merge(A, B)
+    env.library["7"] = library("7", [A2])
+    with pytest.raises(HTTPException) as e:
+        await plr.apply(plr.ApplyRequest(performer_id="7", key=A))
+    assert e.value.status_code == 409 and env.log == []
+
+
+async def test_performer_is_not_deleted_if_its_photo_could_not_be_kept(env):
+    env.library.update({"7": library("7", [A], image_path=None), "8": library("8")})
+    env.save_result(performer(A), performer("local:8", local_performer_id="8"))
+
+    async def update(id_, **fields):
+        if "image" in fields:
+            raise RuntimeError("could not decode image")
+
+    env.stash.update_performer = update
+    with patch.object(plr, "_photo_data_uri", AsyncMock(return_value="data:,x")), pytest.raises(HTTPException) as e:
+        await merge(A, "local:8", confirm_library_merge=True)
+    assert e.value.status_code == 502 and "8" in env.library
+
+
+async def test_removal_leaves_a_performer_created_later_alone(env):
+    env.library["7"] = library("7")
+    env.save_result(performer(A), performer("local:7", local_performer_id="7"))
+    await merge(A, "local:7")
+    env.library.clear()
+    cards = plr.gallery_candidates(env.db, "1")
+    await plr.view_candidates(env.db, cards)
+    env.library["9"] = library("9", [A])
+    await plr.apply(plr.ApplyRequest(performer_id="9", key=A))
+    [group] = (await plr.list_links())["groups"]
+    await plr.remove(plr.RemoveRequest(group_id=group["group_id"]))
+    assert [s["stash_id"] for s in env.library["9"]["stash_ids"]] == ["a"]
+
+
+async def test_two_stashdb_ids_are_refused_with_an_outdated_library_id(env):
+    """Performer 7 was merged into 8 in Stash since the scan."""
+    env.library["8"] = library("8", [F, A2])
+    env.save_result(performer(A), performer(F, local_performer_id="7"))
+    with pytest.raises(HTTPException) as e:
+        await merge(A, F)
+    assert e.value.status_code == 409

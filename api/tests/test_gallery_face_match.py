@@ -529,3 +529,80 @@ async def test_dismissal_in_the_window_survives_a_rescan(db):
         with pytest.raises(HTTPException) as e:
             await _dismiss("pornbox:unknown")
         assert e.value.status_code == 404
+
+
+async def test_deleted_library_performer_can_be_created_again(db, merged):
+    """The scan's own copy of the deleted performer's id must not come back on a later view."""
+    rec_id, stash, _ = merged
+    details = db.get_recommendation(rec_id).details
+    details["candidates"][0]["local_performer_id"] = "99"
+    db.update_recommendation_details(rec_id, details)
+    db.set_performer_link_local(db.get_performer_links()[0]["group_id"], "99")
+    for _ in range(2):
+        assert [c["local_performer_id"] for c in await _view(rec_id)] == [None]
+    with patch.object(rr, "_create_performer_from_stashbox", AsyncMock(return_value={"id": "8"})):
+        assert (await _accept(rec_id, 1))["local_performer_ids"] == {U1: "8"}
+
+
+async def test_restoring_in_the_window_works_after_the_others_were_accepted(db, pending):
+    rec_id, _ = pending
+    await _store_result(db, 1, 2)
+    await rr.set_gallery_candidate_dismissed(rr.SetGalleryCandidateDismissedRequest(
+        recommendation_id=rec_id, key=U2, dismissed=True))
+    assert (await _accept(rec_id, 1))["status"] == "resolved"
+    assert (await _window())[U2] == "dismissed"
+    await _dismiss(U2, dismissed=False)
+    assert (await _window())[U2] == "pending"
+
+
+async def test_dismissals_from_before_the_table_survive_resolving(db, pending):
+    rec_id, _ = pending
+    await _store_result(db, 1, 2)
+    details = db.get_recommendation(rec_id).details
+    details["candidates"][1]["status"] = "dismissed"
+    db.update_recommendation_details(rec_id, details)
+    await _accept(rec_id, 1)
+    assert (await _window())[U2] == "dismissed"
+
+
+async def test_manual_rescan_refreshes_the_pending_recommendation(db, manual):
+    gate, outcome = manual
+    await _scan(db, [_gallery(1)], {"1": _result(1, [_performer(1), _performer(2)])})
+    details = _recs(db)[0].details
+    details["candidates"][0].update(status="accepted", local_performer_id="7")
+    db.update_recommendation_details(_recs(db)[0].id, details)
+
+    outcome["result"] = _result(1, [_performer(1), _performer(3)])
+    await ident.start_gallery_scan("1")
+    with patch.object(rr, "stash_client", MagicMock()):
+        await _finish(gate)
+        [rec] = _recs(db)
+        assert [(c["key"], c["status"], c["local_performer_id"]) for c in rec.details["candidates"]] == [
+            (U1, "accepted", "7"), ("stashdb.org:uuid3", "pending", None)]
+        assert rec.details["gallery_title"] == details["gallery_title"]
+        await _dismiss("stashdb.org:uuid3")
+    assert db.get_recommendation(rec.id).status == "resolved"
+
+
+async def test_restoring_after_a_rescan_reopens_the_gallery_with_the_new_performers(db, pending):
+    rec_id, _ = pending
+    await rr.dismiss_recommendation(rec_id, rr.DismissRequest())
+    await _store_result(db, 1, 3)
+    await _dismiss("stashdb.org:uuid3")
+    await _dismiss("stashdb.org:uuid3", dismissed=False)
+    assert [c["key"] for c in db.get_recommendation(rec_id).details["candidates"]] == [U1, "stashdb.org:uuid3"]
+
+
+async def test_accepting_a_merged_match_for_someone_else_on_stashdb_is_refused(db, merged):
+    rec_id, stash, _ = merged
+    db.delete_performer_link_group(db.get_performer_links()[0]["group_id"])
+    db.save_performer_link_group([
+        {"key": U1, "stashdb_id": "uuid1"}, {"key": "pornbox:b", "stashdb_id": "b"}], U1, None)
+    stranger = {"id": "5", "name": "Other", "tags": [], "image_path": None,
+                "stash_ids": [{"endpoint": "https://stashdb.org/graphql", "stash_id": "other"}]}
+    stash._execute = AsyncMock(return_value={"findPerformer": stranger, "findPerformers": {"performers": []}})
+    with patch.object(rr, "_finalize_hard_match", AsyncMock()) as finalize, pytest.raises(HTTPException) as e:
+        await rr.accept_gallery_face_matches(rr.AcceptGalleryFaceMatchesRequest(
+            recommendation_id=rec_id, selections=[{"key": U1, "resolved_performer_id": "5"}]))
+    assert e.value.status_code == 409 and "StashDB" in e.value.detail
+    finalize.assert_not_awaited()

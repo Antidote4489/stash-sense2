@@ -25,7 +25,7 @@ def find_candidate(combined: list[dict], key: str, status: Optional[str]) -> Opt
     """By its key, or by that of a record in it, for a page that was opened before the merge."""
     options = [c for c in combined if c.get("status") == status]
     return next((c for c in options if c["key"] == key), None) or next(
-        (c for c in options if key in c["member_keys"]), None)
+        (c for c in options if key in (*c["member_keys"], *(r["key"] for r in c["merged"]))), None)
 
 
 def default_main(records: list[dict]) -> str:
@@ -62,11 +62,15 @@ def combine_candidates(candidates: list[dict], links: list[dict]) -> list[dict]:
         }
         group = groups.get(group_id)
         if group:
+            combined["local_performer_id"] = group[0]["local_performer_id"] or next(
+                (c["local_performer_id"] for c in members if c.get("local_performer_id")), None)
+            if not combined["local_performer_id"]:
+                # Nothing is left of a deleted library performer to show or to create it from; prefer a stash-box
+                group = sorted((link for link in group if not link["universal_id"].startswith("local:")),
+                               key=lambda link: (not link["is_main"], "." not in link["universal_id"].split(":")[0])) or group
             main = next((link for link in group if link["is_main"]), group[0])
             combined.update({field: main["record"].get(field) for field in RECORD_FIELDS})
             combined["merged"] = [link["record"] for link in group if link is not main]
-            combined["local_performer_id"] = main["local_performer_id"] or next(
-                (c["local_performer_id"] for c in members if c.get("local_performer_id")), None)
             combined["image_ids"] = list(dict.fromkeys(i for c in members for i in c.get("image_ids") or []))
             combined["image_count"] = len(combined["image_ids"])
             combined["confidence"] = max(c.get("confidence") or 0 for c in members)

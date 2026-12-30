@@ -10,6 +10,7 @@ them all first.
 
 import asyncio
 import logging
+from typing import Optional
 import os
 import time
 
@@ -48,6 +49,38 @@ def candidate_from_result(performer: dict, status: str = "pending") -> dict:
         "distance": performer["best_distance"],
         **{field: performer.get(field) for field in _COPIED_FIELDS},
     }
+
+
+def _details(gallery_id: str, title: str, result, candidates: list[dict]) -> tuple[dict, float]:
+    return {
+        "gallery_id": gallery_id,
+        "gallery_title": title,
+        "total_images": result.total_images,
+        "images_processed": result.images_processed,
+        "faces_detected": result.faces_detected,
+        "incomplete": result.incomplete,
+        "candidates": candidates,
+    }, max(c["confidence"] for c in candidates if c["status"] == "pending")
+
+
+def refresh_pending(db, rec, result, title: Optional[str] = None) -> None:
+    """Bring a pending recommendation up to date with a new scan of its gallery, keeping what was decided."""
+    accepted = {c["key"]: c for c in rec.details["candidates"] if c["status"] == "accepted"}
+    dismissed = db.get_gallery_dismissals(rec.target_id) | {
+        c["key"] for c in rec.details["candidates"] if c["status"] == "dismissed"}
+    candidates = [
+        accepted.get(p.universal_id)
+        or candidate_from_result(p.model_dump(), "dismissed" if p.universal_id in dismissed else "pending")
+        for p in result.performers
+    ]
+    if any(c["status"] == "pending" for c in candidates):
+        details, confidence = _details(rec.target_id, title or rec.details.get("gallery_title"), result, candidates)
+        db.update_pending_recommendation_details(rec.type, "gallery", rec.target_id, details, confidence)
+    elif accepted:
+        db.set_gallery_dismissed(rec.target_id, list(dismissed), True)
+        db.resolve_recommendation(rec.id, action="accepted")
+    elif not result.incomplete:
+        db.delete_recommendation(rec.id)
 
 
 class GalleryFaceMatchAnalyzer(BaseAnalyzer):
@@ -181,31 +214,16 @@ class GalleryFaceMatchAnalyzer(BaseAnalyzer):
     def _save(self, gallery_id: str, title: str, result) -> int:
         """Store a gallery's result, replacing an earlier one. Returns 1 if it is a new recommendation."""
         existing = self.rec_db.get_recommendation_for_target(self.type, "gallery", gallery_id)
-        pending = existing is not None and existing.status == "pending"
+        if existing is not None and existing.status == "pending":
+            refresh_pending(self.rec_db, existing, result, title)
+            return 0
         dismissed = self.rec_db.get_gallery_dismissals(gallery_id)
-        if pending:
-            dismissed |= {c["key"] for c in existing.details["candidates"] if c["status"] == "dismissed"}
         candidates = [
             candidate_from_result(p.model_dump(), "dismissed" if p.universal_id in dismissed else "pending") for p in result.performers
         ]
         if not any(c["status"] == "pending" for c in candidates):
-            if pending and not result.incomplete:
-                self.rec_db.delete_recommendation(existing.id)
             return 0
-
-        details = {
-            "gallery_id": gallery_id,
-            "gallery_title": title,
-            "total_images": result.total_images,
-            "images_processed": result.images_processed,
-            "faces_detected": result.faces_detected,
-            "incomplete": result.incomplete,
-            "candidates": candidates,
-        }
-        confidence = max(c["confidence"] for c in candidates if c["status"] == "pending")
-        if pending:
-            self.rec_db.update_pending_recommendation_details(self.type, "gallery", gallery_id, details, confidence)
-            return 0
+        details, confidence = _details(gallery_id, title, result, candidates)
         if existing is not None and existing.status == "resolved":
             # Accepted before, but the gallery has no performers again
             self.rec_db.delete_recommendation(existing.id)

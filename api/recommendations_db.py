@@ -3210,9 +3210,16 @@ class RecommendationsDB:
         return group_id
 
     def set_performer_link_local(self, group_id: int, performer_id: Optional[str]) -> None:
-        """Remember which library performer a group belongs to."""
+        """Remember which library performer a group belongs to. What was added to an earlier one is of no use then."""
         with self._connection() as conn:
-            conn.execute("UPDATE performer_links SET local_performer_id = ? WHERE group_id = ?", (performer_id, group_id))
+            conn.execute(
+                """
+                UPDATE performer_links SET local_performer_id = ?1,
+                    added = CASE WHEN local_performer_id IS ?1 THEN added ELSE '{}' END
+                WHERE group_id = ?2
+                """,
+                (performer_id, group_id),
+            )
 
     def set_performer_link_added(self, universal_id: str, added: dict) -> None:
         with self._connection() as conn:

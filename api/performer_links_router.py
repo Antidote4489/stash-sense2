@@ -73,7 +73,7 @@ def _chosen_records(db, gallery_id: str, keys: list[str]) -> list[dict]:
     raw = [{**c, "status": None} for c in raw]
     found = {c["key"]: c for c in raw}
     # Also by a record's own key, for a page that was opened before it was merged
-    cards = {k: c for c in combine_candidates(raw, links) for k in (c["key"], *c["member_keys"])}
+    cards = {k: c for c in combine_candidates(raw, links) for k in (*(r["key"] for r in c["merged"]), c["key"], *c["member_keys"])}
     if any(k not in cards for k in keys):
         raise HTTPException(status_code=422, detail="A chosen performer is not in this gallery's results")
     chosen = {}
@@ -98,7 +98,11 @@ async def _library_performers(stash, records: list[dict]) -> dict[str, dict]:
         performer_id = r.get("local_performer_id")
         if not performer_id and r["key"].startswith("local:"):
             performer_id = r["key"].split(":", 1)[1]
-        if not performer_id and not r.get("source"):
+        if performer_id and str(performer_id) not in loaded:
+            loaded[str(performer_id)] = await load_library_performer(stash, str(performer_id))
+        if performer_id and not loaded[str(performer_id)]:
+            performer_id = None  # deleted or merged in Stash since the scan
+        if not performer_id and not r.get("source") and not r["key"].startswith("local:"):
             domain, stash_id = r["key"].split(":", 1)
             endpoint = get_connection_manager().get_endpoint_url(domain) or domain
             performer_id = (await _find_linked_entity_by_stash_id(stash, "performer", endpoint, stash_id) or {}).get("id")
@@ -124,19 +128,24 @@ def _stashdb_conflict(records: list[dict], library: dict[str, dict]) -> Optional
     return STASHDB_CONFLICT if len(people) > 1 else None
 
 
-async def _fill(stash, performer: dict, records: list[dict]) -> tuple[list[str], dict[str, dict]]:
+async def _fill(
+    stash, performer: dict, records: list[dict], before: Optional[dict] = None, absorbed: Optional[dict[str, dict]] = None,
+) -> tuple[list[str], dict[str, dict]]:
     """Fill a library performer's gaps from these records, in this order. Returns the sources that could not be reached,
-    and per record which stash-box ids and profile URLs it added."""
+    and per record which stash-box ids and profile URLs it added, compared to `before` (default: `performer`).
+    `absorbed`: the library performers that were just merged into this one, by record."""
     sources, missing, added = [], [], {}
-    known_ids = {stash_id_key(i) for i in performer.get("stash_ids") or []}
-    known_urls = {normalize_url_for_compare(u) for u in performer.get("urls") or []}
+    before = before or performer
+    known_ids = {stash_id_key(i) for i in before.get("stash_ids") or []}
+    known_urls = {normalize_url_for_compare(u) for u in before.get("urls") or []}
     for r in records:
         fields, reached = await load_record_data(r)
         sources.append(fields)
         if not reached:
             missing.append(r.get("endpoint") or r["key"].split(":", 1)[0])
+        ids = [*(fields.get("stash_ids") or []), *((absorbed or {}).get(r["key"], {}).get("stash_ids") or [])]
         new = {
-            "stash_ids": [i for i in fields.get("stash_ids") or [] if stash_id_key(i) not in known_ids],
+            "stash_ids": [i for i in {stash_id_key(i): i for i in ids}.values() if stash_id_key(i) not in known_ids],
             "urls": [u for u in dict.fromkeys((r.get("profile_url"), r.get("catalogue_url")))
                      if u and normalize_url_for_compare(u) not in known_urls],
         }
@@ -147,14 +156,14 @@ async def _fill(stash, performer: dict, records: list[dict]) -> tuple[list[str],
     return list(dict.fromkeys(missing)), added
 
 
-async def _update(stash, performer: dict, fields: dict) -> None:
+async def _update(stash, performer: dict, fields: dict, photo_required: bool = False) -> None:
     if not fields:
         return
     try:
         await stash.update_performer(performer["id"], **fields)
     except RuntimeError as e:
         # Stash downloads the photo itself, and some sites refuse that
-        if "image" not in fields or "image" not in str(e).lower():
+        if photo_required or "image" not in fields or "image" not in str(e).lower():
             raise
         logger.warning("Performer %s: could not set the photo %s: %s", performer["id"], fields["image"], e)
         fields = {k: v for k, v in fields.items() if k != "image"}
@@ -181,8 +190,10 @@ async def _merge_library_performers(stash, keep: dict, others: list[dict]) -> di
         source = {**other, "image": None}
         if not has_photo(keep):
             source["image"] = await _photo_data_uri(stash, other)
-        await _update(stash, keep, gap_fields(keep, [source]))
+        # The ids last: if moving the content fails, a retry still knows which ones came from the other performer
         await stash.merge_performers([other["id"]], keep["id"])
+        keep = await load_library_performer(stash, keep["id"])
+        await _update(stash, keep, gap_fields(keep, [source]), photo_required=True)
         # Only now, when nothing would be lost
         await stash.destroy_performer(other["id"])
         await _refresh_local_index(stash, other["id"])
@@ -245,15 +256,20 @@ async def view_candidates(db, candidates: list[dict]) -> list[dict]:
     shown = {u for c in candidates for u in (c["key"], *(c.get("linked_universal_ids") or []))}
     deleted = set()
     for group_id, group in groups.items():
-        if not any(link["universal_id"] in shown for link in group):
+        keys = {link["universal_id"] for link in group}
+        if not keys & shown:
             continue
         known = group[0]["local_performer_id"]
+        # Copied by the scan, so they can be outdated too
+        scanned = {str(c["local_performer_id"]) for c in candidates if c.get("local_performer_id")
+                   and keys & {c["key"], *(c.get("linked_universal_ids") or [])}}
         try:
             stash = get_stash_client()
             if known and await load_library_performer(stash, known):
                 continue
             records = [{**link["record"], "local_performer_id": None} for link in group]
             found = await _library_performers(stash, records)
+            deleted |= {i for i in scanned - {known} if not await load_library_performer(stash, i)}
         except Exception as e:  # noqa: BLE001 -- Stash not answering says nothing about the performer
             logger.warning("Could not look up a merged performer in Stash: %s", getattr(e, "detail", e))
             continue
@@ -265,8 +281,16 @@ async def view_candidates(db, candidates: list[dict]) -> list[dict]:
             for link in group:
                 link["local_performer_id"] = performer_id
     if deleted:
-        candidates = [{**c, "local_performer_id": None} if c.get("local_performer_id") in deleted else c for c in candidates]
+        candidates = [{**c, "local_performer_id": None} if str(c.get("local_performer_id")) in deleted else c for c in candidates]
     return combine_candidates(candidates, links)
+
+
+async def require_same_person(stash, db, key: str, performer_id: str) -> None:
+    """Refuse to connect a merged match with a library performer that is someone else on StashDB."""
+    group = _group_of(db.get_performer_links(), key)
+    performer = await load_library_performer(stash, performer_id) if group else None
+    if performer and (conflict := _stashdb_conflict([link["record"] for link in group], {"": performer})):
+        raise HTTPException(status_code=409, detail=conflict)
 
 
 async def apply_group(stash, db, key: str, performer_id: str) -> list[str]:
@@ -278,9 +302,11 @@ async def apply_group(stash, db, key: str, performer_id: str) -> list[str]:
     performer = await load_library_performer(stash, performer_id)
     if not performer:
         raise HTTPException(status_code=404, detail="Performer not found")
+    if conflict := _stashdb_conflict([link["record"] for link in group], {"": performer}):
+        raise HTTPException(status_code=409, detail=conflict)
     missing, added = await _fill(stash, performer, [link["record"] for link in group])
-    _remember_added(db, group, added)
     db.set_performer_link_local(group[0]["group_id"], str(performer_id))
+    _remember_added(db, _group_of(db.get_performer_links(), key), added)
     await _refresh_local_index(stash, performer_id)
     return missing
 
@@ -351,10 +377,12 @@ async def merge(request: MergeRequest):
 
     missing, added = [], {}
     try:
+        before = keep
         if others:
             keep = await _merge_library_performers(stash, keep, others)
         if keep:
-            missing, added = await _fill(stash, keep, records)
+            missing, added = await _fill(
+                stash, keep, records, before, {k: p for k, p in library.items() if p["id"] != keep["id"]})
     except Exception as e:
         logger.warning("Merging %s failed: %s", request.keys, e)
         raise HTTPException(status_code=502, detail=f"Stash could not merge the performers: {e}") from e

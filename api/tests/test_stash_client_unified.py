@@ -227,3 +227,20 @@ class TestAsyncConnection:
 
             with pytest.raises(RuntimeError):
                 await client.test_connection()
+
+
+@pytest.mark.asyncio
+async def test_merge_performers_adds_no_alias_that_only_differs_in_case():
+    """Stash refuses those, after everything was already moved."""
+    from stash_client_unified import StashClientUnified
+    client = StashClientUnified("http://stash", "key")
+    performers = {
+        "1": {"id": "1", "name": "Jane Doe", "alias_list": ["JD"]},
+        "2": {"id": "2", "name": "jane doe", "alias_list": ["jd", "Janey"]},
+    }
+    client.get_performer = AsyncMock(side_effect=lambda id_: performers[id_])
+    for kind in ("scenes", "images", "galleries"):
+        setattr(client, f"get_performer_{kind}", AsyncMock(return_value=[]))
+    client.update_performer_aliases = AsyncMock()
+    await client.merge_performers(["2"], "1")
+    client.update_performer_aliases.assert_awaited_once_with("1", ["JD", "Janey"])

@@ -364,7 +364,7 @@
         });
         if (result.needs_confirmation) {
           confirmed = true;
-          message.textContent = `${result.remove.length > 1 ? 'Several of them' : 'Both'} are in your library. ${result.remove.map(p => p.name).join(', ')} will be merged into ${result.keep.name} and then deleted. This cannot be undone.`;
+          message.textContent = `${result.remove.length > 1 ? 'Several of them' : 'Both'} are in your library. ${result.remove.map(p => p.name).join(', ')} will be merged into ${result.keep.name} and then deleted, without their custom fields. This cannot be undone.`;
           mergeBtn.textContent = 'Merge and delete';
           mergeBtn.classList.add('ss-btn-danger');
           return;
@@ -498,5 +498,6 @@
 
   SS.PerformerMerge = {
     matchFacesHtml, photoUrl, loadFaces, mergedHtml, buttonHtml, start, applyLinks, applyPhoto, reportMissing,
+    forgetFaces: () => loaded.clear(),
   };
 })();
