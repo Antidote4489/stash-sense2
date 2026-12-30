@@ -36,7 +36,7 @@ def _gallery_title(gallery: dict) -> str:
 _COPIED_FIELDS = (
     "universal_id", "name", "original_name", "disambiguation", "endpoint", "confidence", "image_count", "image_ids",
     "country", "image_url", "local_performer_id", "source", "catalogue_url", "profile_url", "member_ids",
-    "linked_universal_ids",
+    "linked_universal_ids", "aliases", "face_distances",
 )
 
 

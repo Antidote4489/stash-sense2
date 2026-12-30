@@ -53,7 +53,7 @@ def scan():
 
     def load_database():
         log.append("load database")
-        router._recognizer = MagicMock(index=index, local_performer_index=None, recognize_face_v2=recognize)
+        router._recognizer = MagicMock(index=index, local_performer_index=None, recognize_face_v2=recognize, aliases={})
 
     mgr.register("face_models", load_models, lambda: router.update_identification_globals(detector=None))
     mgr.register("face_recognition", load_database, lambda: setattr(router, "_recognizer", None))
@@ -145,3 +145,20 @@ def test_gallery_scan_ignores_user_links(scan):
     router._recognizer.performer_link_index = {"stashdb.org:p0": ["stashdb.org:p1"]}
     assert len(run([0, 1, 0, 1]).performers) == 2
     assert configs and not any(c.apply_user_links for c in configs)
+
+
+def test_result_has_what_the_same_person_hint_compares(scan, monkeypatch):
+    run, _, _ = scan
+    monkeypatch.setitem(globals(), "PEOPLE", np.eye(2, 512, dtype=np.float32))
+    PEOPLE[1, 0] = 0.75  # not normalized: only the angle counts
+    first, second = run([0, 1, 0, 1]).performers
+    assert first.face_distances == {"stashdb.org:p1": 0.4} and second.face_distances == {"stashdb.org:p0": 0.4}
+
+    router._recognizer.aliases = {"stashdb.org:p0": ["Zero"]}
+    first, second = run([0, 1, 0, 1]).performers
+    assert (first.aliases, second.aliases) == (["Zero"], [])
+
+
+def test_unlike_faces_are_known_to_be_unlike(scan):
+    run, _, _ = scan
+    assert [p.face_distances for p in run([0, 1, 0, 1]).performers] == [{}, {}]

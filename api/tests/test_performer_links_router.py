@@ -391,3 +391,20 @@ async def test_stash_being_down_is_reported_readably(env):
             with pytest.raises(HTTPException) as e:
                 await call
             assert e.value.status_code == 502 and "Stash" in e.value.detail
+
+
+async def test_both_views_hint_at_the_same_person(env):
+    import identification_router as ir
+    from analyzers.gallery_face_match import candidate_from_result
+    found = [performer(A, name="Jane", face_distances={B: 0.2}), performer(B, name="jane", face_distances={A: 0.2}),
+             performer(F, name="Zoe", face_distances={})]
+    expected = [{"keys": [A, B], "reasons": [{"text": "Similar faces", "keys": [A, B]},
+                                             {"text": 'Same name or alias "Jane"', "keys": [A, B]}]}]
+    env.db.save_gallery_result("1", {"gallery_id": "1", "total_images": 2, "images_processed": 2, "faces_detected": 4,
+                                     "performers": found})
+    with patch.object(ir, "get_rec_db", lambda: env.db):
+        assert (await ir.get_gallery_scan_status("1")).result.same_person_hints == expected
+    rec_id = env.db.create_recommendation("gallery_face_match", "gallery", "1", {
+        "gallery_id": "1", "candidates": [candidate_from_result(p) for p in found]}, 0.7)
+    with patch.object(rr, "_enrich_scene_face_match_candidates_with_local_links", AsyncMock()):
+        assert (await rr.get_recommendation(rec_id)).details["same_person_hints"] == expected

@@ -6938,24 +6938,30 @@
       }));
     });
 
+    const mergeOptions = {
+      root: container, galleryId, candidates: pending,
+      onMerged: async () => {
+        const keepTags = wantsTags();
+        try {
+          const fresh = await RecommendationsAPI.getOne(rec.id);
+          if (currentState.view !== 'detail' || currentState.selectedRec?.id !== rec.id) return;
+          currentState.selectedRec = fresh;
+          const cached = currentState.listCache?.recommendations.find(r => r.id === rec.id);
+          if (cached) cached.details = fresh.details;
+          renderGalleryFaceMatchDetail(container, fresh, keepTags);
+        } catch (e) {
+          showToast(`Merged, but the page could not be updated: ${e.message}`, 'error', 6000);
+        }
+      },
+    };
     container.querySelectorAll('.ss-merge-start-btn').forEach(btn => {
-      btn.addEventListener('click', () => SS.PerformerMerge.start({
-        root: container, galleryId, candidates: pending, key: btn.dataset.key,
-        onMerged: async () => {
-          const keepTags = wantsTags();
-          try {
-            const fresh = await RecommendationsAPI.getOne(rec.id);
-            if (currentState.view !== 'detail' || currentState.selectedRec?.id !== rec.id) return;
-            currentState.selectedRec = fresh;
-            const cached = currentState.listCache?.recommendations.find(r => r.id === rec.id);
-            if (cached) cached.details = fresh.details;
-            renderGalleryFaceMatchDetail(container, fresh, keepTags);
-          } catch (e) {
-            showToast(`Merged, but the page could not be updated: ${e.message}`, 'error', 6000);
-          }
-        },
-      }));
+      btn.addEventListener('click', () => SS.PerformerMerge.start({ ...mergeOptions, key: btn.dataset.key }));
     });
+    if (isPending) {
+      SS.PerformerMerge.showHints({
+        ...mergeOptions, cards: container.querySelector('.ss-sfm-persons'), hints: d.same_person_hints,
+      });
+    }
 
     const acceptAllBtn = container.querySelector('#ss-gfm-accept-all-btn');
     acceptAllBtn?.addEventListener('click', () => {

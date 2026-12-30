@@ -18,7 +18,7 @@ import face_config
 from recommendations_db import Recommendation, RecommendationsDB
 from performer_data import stashbox_update_fields
 from performer_disambiguation import get_disambiguation
-from performer_links import combine_candidates, find_candidate, person_ids
+from performer_links import combine_candidates, find_candidate, person_ids, same_person_hints
 from rate_limiter import user_is_waiting
 from stash_client_unified import StashClientUnified
 from analyzers import DuplicatePerformerAnalyzer, DuplicateSceneFilesAnalyzer, DuplicateScenesAnalyzer, UpstreamPerformerAnalyzer, UpstreamTagAnalyzer, UpstreamStudioAnalyzer, UpstreamSceneAnalyzer
@@ -1466,6 +1466,7 @@ async def get_recommendation(rec_id: int):
     elif rec.type == "gallery_face_match":
         from performer_links_router import view_candidates
         rec.details["candidates"] = await view_candidates(db, rec.details["candidates"])
+        rec.details["same_person_hints"] = same_person_hints(rec.details["candidates"])
         await _enrich_scene_face_match_candidates_with_local_links(stash, rec.details["candidates"])
 
     return RecommendationResponse(

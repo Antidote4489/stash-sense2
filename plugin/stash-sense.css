@@ -5064,6 +5064,33 @@ a.ss-face-slot:focus-visible {
   color: var(--bs-secondary-color, #999);
 }
 
+.ss-person-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--bs-border-color, #444);
+  border-left: 3px solid var(--bs-primary, #0d6efd);
+  border-radius: 4px;
+  font-size: 13px;
+  text-align: left;
+}
+
+.ss-person-hint > div {
+  flex: 1 1 240px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ss-person-hint ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  color: var(--bs-secondary-color, #999);
+}
+
 .ss-person-dismissed .ss-match {
   opacity: 0.5;
 }
@@ -5085,6 +5112,7 @@ a.ss-face-slot:focus-visible {
 }
 
 /* Choosing who is the same person */
+.ss-merge-choosing .ss-person-hints,
 .ss-merge-choosing .ss-match-buttons,
 .ss-merge-choosing .ss-gallery-performer-actions,
 .ss-merge-choosing .ss-gallery-actions-bar,

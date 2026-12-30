@@ -2992,8 +2992,8 @@
           const cards = undecided();
           resultsDiv.querySelector('.ss-accept-all-btn').style.display = cards.length ? '' : 'none';
           resultsDiv.querySelectorAll('.ss-merge-start-btn').forEach(btn => { btn.hidden = cards.length < 2; });
+          SS.PerformerMerge.showHints({ ...mergeOptions(), cards: personsDiv, hints: results.same_person_hints });
         };
-        modal._updateGalleryButtons();
 
         // Shows the merged result, without losing the user's place or choices
         const reload = async () => {
@@ -3021,14 +3021,16 @@
           }
         };
         resultsDiv.querySelectorAll('.ss-merge-start-btn').forEach(btn => {
-          btn.addEventListener('click', () => {
-            const keys = new Set(undecided().map(el => el.dataset.mergeKey));
-            SS.PerformerMerge.start({
-              root: resultsDiv, galleryId, candidates: results.performers.filter(p => p.status !== 'dismissed' && keys.has(p.key)),
-              key: btn.dataset.key, onMerged: reload,
-            });
-          });
+          btn.addEventListener('click', () => SS.PerformerMerge.start({ ...mergeOptions(), key: btn.dataset.key }));
         });
+        const mergeOptions = () => {
+          const keys = new Set(undecided().map(el => el.dataset.mergeKey));
+          return {
+            root: resultsDiv, galleryId, onMerged: reload,
+            candidates: results.performers.filter(p => p.status !== 'dismissed' && keys.has(p.key)),
+          };
+        };
+        modal._updateGalleryButtons();
 
         resultsDiv.querySelectorAll('.ss-gallery-dismiss-btn').forEach(btn => {
           btn.addEventListener('click', async () => {

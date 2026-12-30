@@ -3,6 +3,8 @@
 ### 0.55.0 (sidecar)
 - Feature: matches from different sources can be merged into one performer. The connection is remembered for every later
   scan, and missing details, links and aliases are filled in from the other sources.
+- Feature: gallery matches with similar faces or a shared name or alias are reported as possibly the same person.
+  Galleries scanned before only compare names until they are scanned again.
 - Feature: face pictures of each performer found in a gallery, also as their photo if no source has one.
 - Improvement: dismissing a performer of a gallery is remembered for that gallery, wherever it was dismissed.
 - Fix: merging two library performers failed halfway if their names or aliases differed only in upper and lower case.
@@ -12,6 +14,7 @@
 ### 0.46.0 (plugin)
 - Feature: "Same person..." on gallery matches compares and merges them, in the recommendations and in the window of the
   gallery button (now requires sidecar v0.55.0+).
+- Feature: a hint above gallery matches that might be the same person, with the reason. Nothing is merged on its own.
 - Feature: every gallery match shows some of its faces from that gallery, and the gallery window can dismiss matches.
 - Feature: if no source has a photo of a performer, one of the faces from the gallery can be used.
 - Feature: a "Merged" tab lists your merges and can remove a connection for new matches.

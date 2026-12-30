@@ -47,7 +47,7 @@ from stashbox_utils import _get_stashbox_client, _extract_endpoint
 from performer_disambiguation import get_disambiguation
 from sprite_parser import fetch_sprite_from_stash
 from analyzers.gallery_face_match import candidate_from_result, refresh_pending
-from performer_links import person_ids
+from performer_links import DIFFERENT_FACES, person_ids, same_person_hints
 from performer_links_router import view_candidates
 from recommendations_router import (
     dismiss_in_gallery,
@@ -256,6 +256,8 @@ class GalleryPerformerResult(BaseModel):
     original_name: Optional[str] = None
     member_ids: list[str] = Field([], description="The performer_id of every record of this person that was found")
     linked_universal_ids: list[str] = Field([], description="Every id the database knows this person under")
+    aliases: list[str] = Field([], description="Other names of this person in the database and the library")
+    face_distances: Optional[dict[str, float]] = Field(None, description="Distance to the faces of the other performers, by universal id. Clearly different ones are left out.")
     # Only in GET /identify/gallery/{id}/status, where records the user merged are combined:
     key: Optional[str] = None
     status: Optional[str] = Field(None, description="'dismissed' or 'pending'")
@@ -281,6 +283,7 @@ class GalleryIdentifyResponse(BaseModel):
     performers: list[GalleryPerformerResult]
     errors: list[str] = []
     incomplete: bool = Field(False, description="True if the scan was stopped or some images could not be fetched, so a retry may find more")
+    same_person_hints: list[dict] = Field([], description="Only in the status: performers that might be one person, see performer_links.same_person_hints()")
 
 
 class SceneIdentifyRequest(BaseModel):
@@ -776,6 +779,7 @@ async def get_gallery_scan_status(gallery_id: str):
     result, finished_at = db.get_gallery_result(gallery_id)
     if result and result["performers"]:
         result["performers"] = await _performers_to_show(db, gallery_id, result["performers"])
+        result["same_person_hints"] = same_person_hints(result["performers"])
     return GalleryScanStatus(
         running=False, error=scan.error if scan else None, result=result, finished_at=finished_at,
     )
@@ -790,7 +794,8 @@ async def _performers_to_show(db, gallery_id: str, performers: list[dict]) -> li
         candidates.append({**p, **c, "status": "pending" if dismissed.isdisjoint(person_ids(c)) else "dismissed"})
     combined = await view_candidates(db, candidates)
     return [
-        {**c, "performer_id": c["stashdb_id"], "linked_universal_ids": c["linked_universal_ids"] or []} for c in combined
+        {**c, "performer_id": c["stashdb_id"], "linked_universal_ids": c["linked_universal_ids"] or [],
+         "aliases": c["aliases"] or []} for c in combined
     ]
 
 
@@ -1108,6 +1113,8 @@ async def _match_gallery_faces(
     """Identify the faces found by _detect_gallery_faces(). Needs the performer database only."""
     total_images = found.total_images
     appearances_of: dict[str, list[tuple[str, PerformerMatch]]] = defaultdict(list)  # person -> (image id, match)
+    faces_of: dict[str, list[np.ndarray]] = defaultdict(list)
+    average_faces: dict[str, np.ndarray] = {}  # universal id -> normalized
     images_processed = len(found.images)
     total_faces = sum(len(faces) for _, _, faces in found.images)
     errors, incomplete = found.errors, found.incomplete
@@ -1140,11 +1147,13 @@ async def _match_gallery_faces(
         for result in results:
             if result.matches:
                 best = result.matches[0]
-                appearances_of[_canonical_identity(best, link_index) or best.stashdb_id].append((img_id, best))
+                person = _canonical_identity(best, link_index) or best.stashdb_id
+                appearances_of[person].append((img_id, best))
+                faces_of[person].append(result.embedding.embedding)
 
     # Aggregate results
     performers = []
-    for appearances in appearances_of.values():
+    for person, appearances in appearances_of.items():
         matches = [match for _, match in appearances]
         distances = [m.combined_score for m in matches]
         image_ids = list(dict.fromkeys(img_id for img_id, _ in appearances))
@@ -1164,6 +1173,13 @@ async def _match_gallery_faces(
         known = [u for uid, m in records.items() for u in (uid, *(getattr(m, "linked_universal_ids", None) or []))]
         linked = [*known, *(u for uid in known for u in link_index.get(uid, []))]
 
+        average = np.mean(faces_of[person], axis=0)
+        average_faces[shown.universal_id] = average / (np.linalg.norm(average) or 1.0)
+        local_id = next(filter(None, (getattr(m, "local_performer_id", None) for m in records.values())), None)
+        aliases = [name for uid in dict.fromkeys(linked) for name in _recognizer.aliases.get(uid, [])]
+        if local_id and _recognizer.local_performer_index:
+            aliases += _recognizer.local_performer_index.mapping.get(str(local_id), {}).get("aliases") or []
+
         performers.append(GalleryPerformerResult(
             performer_id=shown.stashdb_id,
             name=shown.name,
@@ -1175,16 +1191,22 @@ async def _match_gallery_faces(
             country=shown.country,
             image_url=shown.image_url,
             endpoint=_extract_endpoint(shown.universal_id),
-            local_performer_id=next(filter(None, (getattr(m, "local_performer_id", None) for m in records.values())), None),
+            local_performer_id=local_id,
             disambiguation=get_disambiguation(shown.universal_id),
             universal_id=shown.universal_id,
             source=getattr(shown, "source", None),
             catalogue_url=getattr(shown, "catalogue_url", None),
             profile_url=getattr(shown, "profile_url", None),
             original_name=getattr(shown, "original_name", None),
+            aliases=list(dict.fromkeys([*(m.name for m in records.values() if m.name != shown.name), *aliases])),
             member_ids=list(dict.fromkeys(m.stashdb_id for m in records.values())),
             linked_universal_ids=list(dict.fromkeys(linked)),
         ))
+
+    for p in performers:
+        p.face_distances = {
+            uid: round(distance, 2) for uid, face in average_faces.items()
+            if uid != p.universal_id and (distance := 1.0 - float(face @ average_faces[p.universal_id])) < DIFFERENT_FACES}
 
     # Sort by image count desc, then best distance asc
     performers.sort(key=lambda p: (-p.image_count, p.best_distance))

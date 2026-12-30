@@ -217,11 +217,12 @@
    * Let the user choose the other matches of one person, compare and merge them.
    * `root` contains a [data-merge-key] element per undecided match. `onMerged`
    * is called once the sidecar has merged them, to load the results again.
+   * `others`: keys that are ticked from the start.
    */
-  function start({ root, galleryId, candidates, key, onMerged }) {
+  function start({ root, galleryId, candidates, key, others = [], onMerged }) {
     root.querySelector('.ss-merge-bar')?._cancel();
     const first = candidates.find(c => c.key === key);
-    const chosen = new Set([key]);
+    const chosen = new Set([key, ...others]);
     const added = [];
 
     const bar = document.createElement('div');
@@ -260,7 +261,7 @@
       label.innerHTML = '<input type="checkbox" /> <span></span>';
       const box = label.querySelector('input');
       box.value = card.dataset.mergeKey;
-      box.checked = box.value === key;
+      box.checked = chosen.has(box.value);
       box.addEventListener('change', () => {
         if (box.checked) chosen.add(box.value);
         else chosen.delete(box.value);
@@ -285,6 +286,43 @@
     root.appendChild(bar);
     update();
     added.map(label => label.querySelector('input:not(:disabled)')).find(Boolean)?.focus({ preventScroll: true });
+  }
+
+  /**
+   * Point out matches that might be one person, and why, above `cards`. Call it
+   * again whenever `candidates` (the undecided ones) change. Takes the options
+   * of start().
+   */
+  function showHints({ root, cards, hints, candidates, ...options }) {
+    root.querySelector('.ss-person-hints')?.remove();
+    const byKey = new Map(candidates.map(c => [c.key, c]));
+    const label = (key) => {
+      const c = byKey.get(key);
+      return `<strong>${esc(c.name)}</strong> (${esc(sourceOf(c))})`;
+    };
+    const box = document.createElement('div');
+    box.className = 'ss-person-hints';
+    for (const hint of hints || []) {
+      const reasons = hint.reasons
+        .map(r => ({ text: r.text, keys: r.keys.filter(k => byKey.has(k)) }))
+        .filter(r => r.keys.length > 1);
+      const keys = hint.keys.filter(k => reasons.some(r => r.keys.includes(k)));
+      if (!keys.length) continue;
+      const row = document.createElement('div');
+      row.className = 'ss-person-hint';
+      row.innerHTML = `
+        <div>
+          These ${keys.length} might be the same person: ${keys.map(label).join(', ')}
+          <ul>${reasons.map(r => `<li>${esc(r.text)}${r.keys.length < keys.length ? `: ${r.keys.map(label).join(', ')}` : ''}</li>`).join('')}</ul>
+        </div>
+        <button type="button" class="ss-btn ss-btn-secondary ss-btn-sm">Same person...</button>`;
+      row.querySelector('button').addEventListener('click', () => {
+        start({ root, candidates, key: keys[0], others: keys.slice(1), ...options });
+        cards.querySelector(`[data-merge-key="${CSS.escape(keys[0])}"]`)?.scrollIntoView({ block: 'nearest' });
+      });
+      box.appendChild(row);
+    }
+    if (box.children.length) cards.before(box);
   }
 
   // ==================== Compare window ====================
@@ -546,7 +584,7 @@
   if (SS.getRoute().type === 'plugin') setTimeout(injectTab, 900);
 
   SS.PerformerMerge = {
-    matchFacesHtml, photoUrl, loadFaces, mergedHtml, buttonHtml, start, applyLinks, applyPhoto, reportMissing,
+    matchFacesHtml, photoUrl, loadFaces, mergedHtml, buttonHtml, start, showHints, applyLinks, applyPhoto, reportMissing,
     forgetFaces: () => loaded.clear(),
   };
 })();
