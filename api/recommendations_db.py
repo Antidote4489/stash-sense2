@@ -15,8 +15,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Iterator, Any
 
+from performer_links import RECORD_FIELDS
 
-SCHEMA_VERSION = 27
+
+SCHEMA_VERSION = 28
 
 # The recommendation type whose target_id is a scene PAIR "<a>:<b>" (a < b) -- see the
 # "Duplicate-scene dismissals" section of RecommendationsDB.
@@ -117,6 +119,27 @@ GALLERY_RESULT_SCHEMA = """
         gallery_id TEXT PRIMARY KEY,
         result TEXT NOT NULL,
         finished_at TEXT DEFAULT (datetime('now'))
+    );
+"""
+
+
+# performer_links: records of different sources the user marked as one person (see performer_links.py). `added` is what
+# a record newly contributed to the library performer, so removing the link can take exactly that back.
+# gallery_dismissals: performers dismissed for one gallery, whichever view they were dismissed in.
+PERFORMER_LINK_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS performer_links (
+        universal_id TEXT PRIMARY KEY,
+        group_id INTEGER NOT NULL,
+        is_main INTEGER NOT NULL DEFAULT 0,
+        record TEXT NOT NULL,
+        added TEXT NOT NULL DEFAULT '{}',
+        local_performer_id TEXT,
+        created_at TEXT DEFAULT (datetime('now'))
+    );
+    CREATE TABLE IF NOT EXISTS gallery_dismissals (
+        gallery_id TEXT NOT NULL,
+        universal_id TEXT NOT NULL,
+        PRIMARY KEY (gallery_id, universal_id)
     );
 """
 
@@ -503,6 +526,7 @@ class RecommendationsDB:
         conn.executescript(DELTA_SCOPE_SCHEMA)
         conn.executescript(GALLERY_SCAN_SCHEMA)
         conn.executescript(GALLERY_RESULT_SCHEMA)
+        conn.executescript(PERFORMER_LINK_SCHEMA)
 
     def _migrate_schema(self, conn: sqlite3.Connection, from_version: int):
         """Migrate schema from older version."""
@@ -1008,6 +1032,10 @@ class RecommendationsDB:
         if from_version < 27:
             conn.executescript(GALLERY_RESULT_SCHEMA)
             conn.execute("UPDATE schema_version SET version = 27")
+
+        if from_version < 28:
+            conn.executescript(PERFORMER_LINK_SCHEMA)
+            conn.execute("UPDATE schema_version SET version = 28")
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -3114,6 +3142,66 @@ class RecommendationsDB:
         with self._connection() as conn:
             row = conn.execute("SELECT * FROM gallery_results WHERE gallery_id = ?", (gallery_id,)).fetchone()
             return (json.loads(row["result"]), row["finished_at"]) if row else (None, None)
+
+    def set_gallery_dismissed(self, gallery_id: str, universal_ids: list[str], dismissed: bool) -> None:
+        with self._connection() as conn:
+            conn.executemany(
+                "INSERT OR IGNORE INTO gallery_dismissals (gallery_id, universal_id) VALUES (?, ?)" if dismissed else
+                "DELETE FROM gallery_dismissals WHERE gallery_id = ? AND universal_id = ?",
+                [(str(gallery_id), uid) for uid in universal_ids],
+            )
+
+    def get_gallery_dismissals(self, gallery_id: str) -> set[str]:
+        with self._connection() as conn:
+            return {row[0] for row in conn.execute(
+                "SELECT universal_id FROM gallery_dismissals WHERE gallery_id = ?", (str(gallery_id),))}
+
+    # ==================== Performer Links ====================
+
+    def get_performer_links(self) -> list[dict]:
+        """Every record the user merged, by group, the main record first."""
+        with self._connection() as conn:
+            rows = conn.execute("SELECT * FROM performer_links ORDER BY group_id, is_main DESC, rowid").fetchall()
+        return [{**dict(row), "record": json.loads(row["record"]), "added": json.loads(row["added"])} for row in rows]
+
+    def save_performer_link_group(self, records: list[dict], main_id: str, local_performer_id: Optional[str]) -> int:
+        """Link these records, together with every group one of them already belongs to. Returns the group id."""
+        with self._connection() as conn:
+            marks = ",".join("?" * len(records))
+            old = [row[0] for row in conn.execute(
+                f"SELECT DISTINCT group_id FROM performer_links WHERE universal_id IN ({marks})",
+                [r["key"] for r in records],
+            )]
+            # Never reused after a removal, so a page that is still open can't remove a different group
+            newest = conn.execute("SELECT COALESCE(MAX(group_id), 0) FROM performer_links").fetchone()[0]
+            group_id = max(int(time.time() * 1000), newest + 1)
+            conn.executemany("UPDATE performer_links SET group_id = ? WHERE group_id = ?", [(group_id, g) for g in old])
+            conn.executemany(
+                """
+                INSERT INTO performer_links (universal_id, group_id, record) VALUES (?, ?, ?)
+                ON CONFLICT(universal_id) DO UPDATE SET record = excluded.record
+                """,
+                [(r["key"], group_id, json.dumps({f: r.get(f) for f in RECORD_FIELDS})) for r in records],
+            )
+            conn.execute(
+                "UPDATE performer_links SET is_main = (universal_id = ?), local_performer_id = ? WHERE group_id = ?",
+                (main_id, local_performer_id, group_id),
+            )
+        return group_id
+
+    def set_performer_link_local(self, group_id: int, performer_id: Optional[str]) -> None:
+        """Remember which library performer a group belongs to."""
+        with self._connection() as conn:
+            conn.execute("UPDATE performer_links SET local_performer_id = ? WHERE group_id = ?", (performer_id, group_id))
+
+    def set_performer_link_added(self, universal_id: str, added: dict) -> None:
+        with self._connection() as conn:
+            conn.execute(
+                "UPDATE performer_links SET added = ? WHERE universal_id = ?", (json.dumps(added), universal_id))
+
+    def delete_performer_link_group(self, group_id: int) -> None:
+        with self._connection() as conn:
+            conn.execute("DELETE FROM performer_links WHERE group_id = ?", (group_id,))
 
     # ==================== Image Fingerprints ====================
 
