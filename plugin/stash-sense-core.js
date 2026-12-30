@@ -23,7 +23,7 @@
   // change this constant to match.
   const PLUGIN_ID = 'stash-sense2';
   const PLUGIN_NAME = 'Stash Sense 2';
-  const PLUGIN_VERSION = '0.45.3';
+  const PLUGIN_VERSION = '0.46.0';
 
   // Where each half of this project actually ships from on GitHub -- NOT
   // the same repo for both, despite both living in this one monorepo's
@@ -69,7 +69,10 @@
   //
   // Bumped to 0.52.0 for background gallery identification: the gallery
   // button now uses /identify/gallery/{id}/start, /status and /stop.
-  const MIN_SIDECAR_VERSION = '0.52.0';
+  //
+  // Bumped to 0.55.0 for merged performers: /performer-links/*, the face
+  // pictures and dismissing a match of a gallery don't exist on an older sidecar.
+  const MIN_SIDECAR_VERSION = '0.55.0';
 
   // Default settings
   const DEFAULTS = {
@@ -884,7 +887,7 @@
   //
   // The plugin page is one Stash route (/plugins/<id>) that swaps its own
   // DOM, so its position lives in query parameters:
-  //   tab     recommendations (default) | operations | settings
+  //   tab     recommendations (default) | operations | merged | settings
   //   type    recommendation type (queue) open in the Recommendations tab
   //   status  pending (default) | resolved | dismissed
   //   page    1-based list page (default 1)

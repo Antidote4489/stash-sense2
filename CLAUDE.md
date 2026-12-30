@@ -78,7 +78,7 @@ every change — that's gone; this checkout is the only one that matters.)
 #    is a separate, independent track and does not need bumping here.
 # 2. Sync the plugin/ source files into the public repo's copy, renaming
 #    the manifest to match its directory-derived id:
-cp plugin/stash-sense-core.js plugin/stash-sense.js plugin/stash-sense-operations.js \
+cp plugin/stash-sense-core.js plugin/stash-sense-performer-merge.js plugin/stash-sense.js plugin/stash-sense-operations.js \
    plugin/stash-sense-recommendations.js plugin/stash-sense-settings.js \
    plugin/stash-sense.css plugin/stash_sense_backend.py \
    <stash-plugin-repo-checkout>/plugins/stash-sense2/
@@ -124,7 +124,7 @@ Two components talking to one Stash instance:
 
 **Two databases:**
 - `performers.db` — Read-only, distributed via GitHub Releases on `AnonTester/stash-sense-data`. Face metadata, stash-box IDs, usearch ANN indices (buffalo_l: one 512-dim embedding per face). Built and published by a **separate, private** repo — `stash-sense-data-gen` — which crawls stash-box endpoints, embeds new/changed faces, and cuts a dated release (full + delta zips) roughly biweekly via cron. This repo's `database_updater.py` is what checks that release repo for updates; it has no involvement in producing them. See `stash-sense-data-gen`'s own `CLAUDE.md` for that pipeline's deployment/scheduling/publishing details — don't duplicate that documentation here.
-- `stash_sense.db` — Read-write, user-local. Recommendations, watermarks, upstream snapshots, scene fingerprints (full per-person candidate match list, not just a best-match summary — see `scene_fingerprint_matches`), and the scene face-embedding cache (see "Face identification caching" below). Schema version 27 (`recommendations_db.py`). Survives face DB updates.
+- `stash_sense.db` — Read-write, user-local. Recommendations, watermarks, upstream snapshots, scene fingerprints (full per-person candidate match list, not just a best-match summary — see `scene_fingerprint_matches`), and the scene face-embedding cache (see "Face identification caching" below). Schema version 28 (`recommendations_db.py`). Survives face DB updates.
 
 **Startup sequence (`main.py`):** Hardware detection → model manager init → ResourceManager registration → recommendations DB init → settings system → StashBox connection manager → queue manager start. Face recognition eager-loads in the background right after settings init (a non-blocking `asyncio.create_task`, not gated on any request) — `/health`'s `face_recognition_loading` flag covers the loading-in-progress window; a request arriving mid-load just waits on that same in-flight load. Only the *unload* side stays lazy, governed by `idle_unload_minutes`.
 
@@ -190,6 +190,9 @@ A scene is only treated as safe if it clears both tiers **and** its own stored `
 
 **Where the dirty state comes from**: `delta_applier.apply_delta_db()`/`apply_delta_chain()` already know exactly which local performer rows and face vectors a delta touched (needed for the apply itself) — `_record_dirty_state()` resolves each touched local `performer_id` into the *actual* `universal_id` a scene's stored matches would use (via `export_db_to_json._performer_universal_ids()`, reused rather than reimplemented — a performer linked to more than one stash-box endpoint only ever gets ONE universal_id, picked by endpoint priority, so building it by hand from a single delta row's own endpoint would sometimes get it wrong), for both the pre-delta (`backup_dir/performers.db`) and post-delta identity, then writes into `recommendations_db.py`'s `dirty_universal_ids`/`dirty_face_vectors`/`dirty_tracking_state` tables (`DELTA_SCOPE_SCHEMA`, schema v21). This is the one deliberate, narrow exception to `database_updater.py`'s "`stash_sense.db` is never touched" guarantee — bookkeeping only, never fingerprint/recommendation content, and it degrades safely if it fails (see `database_updater.py`'s own module docstring). Dirty state accumulates across however many deltas get applied before the next real Refresh Outdated run (nothing is consumed until then) and is drained (`clear_dirty_state`) only after a full, clean (non-paused) pass.
 
+### Merged performers (`performer_links`)
+The user can mark matches from different sources as one person (`performer_links` table, one group per person, first record = main). `identification_router.refresh_user_links()` hands the groups to the recognizer, scene matcher and image matching, so every new match resolves to the group's main record; stored gallery results are combined when shown (`performer_links.combine_candidates`), never rewritten. Records with different StashDB ids can't be merged (409). Library performers are only filled in, never overwritten; merging two library performers needs an explicit confirmation. `added` remembers which ids/URLs a merge gave the library performer, so removing the group takes exactly those back (otherwise they would reconnect the records). Dismissals per gallery live in `gallery_dismissals`, shared by the recommendation and the gallery button.
+
 ### Recommendations Engine
 `BaseAnalyzer` (`analyzers/base.py`) + incremental watermarking pattern. Each analyzer type has a `logic_version` class attribute — bumping it auto-clears stale snapshots/watermarks for full re-analysis on next run. Analyzers (`recommendations_router.py`'s `ANALYZERS` dict): duplicate performers, duplicate scene files, duplicate scenes, upstream performer/tag/studio/scene changes, scene stash-box tagger (`scene_fingerprint_match` — links untagged scenes via stash-box's own scene-fingerprint matching), face recommendations (`scene_face_match` — see "Face identification caching" above for exactly what it reads/recomputes and when).
 
@@ -237,7 +240,7 @@ Translation: `recommendations_router.py:update_performer_fields()`
 
 - `api/main.py` — App entry point, lifespan, router wiring, eager-load setup
 - `api/recommendations_router.py` — All recommendation API endpoints
-- `api/recommendations_db.py` — SQLite layer (schema v17), migrations
+- `api/recommendations_db.py` — SQLite layer (schema v28), migrations
 - `api/queue_router.py` / `api/queue_manager.py` — Job queue API and execution engine
 - `api/job_models.py` — `JOB_REGISTRY` and all job type definitions
 - `api/base_job.py` — `BaseJob` ABC and `JobContext`
@@ -252,7 +255,10 @@ Translation: `recommendations_router.py:update_performer_fields()`
 - `api/identification_router.py` — `/identify/*` endpoints; the layer 1/2/3 caching logic described above lives here (`_identify_scene_from_cache`, `_process_sprite_frames`, `_prepare_scene_identify`)
 - `api/fingerprint_generator.py` — Fingerprint Missing / Refresh Outdated's bulk scan logic (`SceneFingerprintGenerator.generate_all`)
 - `api/analyzers/scene_face_match.py` — Face Recommendations analyzer, see "Face identification caching" above
+- `api/performer_links.py` / `api/performer_links_router.py` — Combining matches of merged performers; `/performer-links/*` endpoints
+- `api/performer_data.py` — Loads a source record's details and works out what a library performer is missing
 - `api/delta_scope.py` — Refresh Outdated / Face Recommendations delta-scoping decision (`scenes_needing_rematch`), see "Delta-scoped Refresh Outdated / Face Recommendations" above
+- `plugin/stash-sense-performer-merge.js` — Face pictures, merging and the "Merged performers" tab, shared by both gallery views
 - `plugin/stash-sense-recommendations.js` — Recommendations dashboard UI
 - `plugin/stash-sense-settings.js` — Settings and model management UI
 - `plugin/stash-sense-operations.js` — Operation queue UI
