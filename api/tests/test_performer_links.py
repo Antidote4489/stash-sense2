@@ -94,3 +94,95 @@ def test_migrates_from_27(tmp_path):
     assert db.get_performer_links() == [] and db.get_gallery_dismissals("1") == set()
     with sqlite3.connect(path) as conn:
         assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == SCHEMA_VERSION
+
+
+# ==================== Matching ====================
+
+DOMAINS = ["stashdb.org"]
+
+
+def _recognizer(links=(), dataset_links=None):
+    """A FaceRecognizer with three known performers and no models or face index."""
+    pytest.importorskip("usearch")
+    from recognizer import FaceRecognizer
+    r = FaceRecognizer.__new__(FaceRecognizer)
+    r.performers = {uid: {"name": uid.upper(), "source": uid.split(":")[0]} for uid in (A, B, C)}
+    r.aliases, r.stashbox_siblings, r.stashbox_alt_primary = {}, {}, {}
+    r.local_performer_index, r.local_catalogue_link_index = None, {}
+    r.dataset_link_index = r.performer_link_index = dataset_links or {}
+    r.index, r.faces, r.face_yaw = None, [], []
+    r.apply_user_links(list(links))
+    return r
+
+
+def _face_matches(recognizer, monkeypatch, uids, config=None, distance=0.3):
+    """recognize_face_v2 with these candidates found by the index search."""
+    import matching
+    import recognizer as module
+    found = [matching.CandidateMatch(universal_id=u, name=u, face_index=1, distance=distance, combined_distance=distance)
+             for u in uids]
+    config = config or matching.MatchingConfig()
+
+    def match_face(performer_link_index=None, endpoint_priority_domains=None, **kw):
+        matches = matching.collapse_linked_candidates(found, performer_link_index, endpoint_priority_domains)
+        return matching.MatchingResult(matches=matches)
+
+    monkeypatch.setattr(module, "match_face", match_face)
+    from embeddings import FaceEmbedding
+    return recognizer.recognize_face_v2(None, config, embedding=FaceEmbedding(embedding=None))[0]
+
+
+def test_user_main_outranks_endpoint_priority(db, monkeypatch):
+    from scene_matcher import _pick_priority_match
+    db.save_performer_link_group([cand(A), cand(B)], B, None)
+    r = _recognizer(db.get_performer_links())
+    monkeypatch.setattr("recognizer.get_connection_manager", lambda: 1 / 0)  # no endpoints configured
+    assert [m.universal_id for m in _face_matches(r, monkeypatch, [A, B, C])] == [B, C]
+    matches = [r.build_linked_substitute_match(u, _face_matches(r, monkeypatch, [C])[0]) for u in (A, B)]
+    assert _pick_priority_match(matches, [B, *DOMAINS]).universal_id == B
+
+
+def test_secondary_match_becomes_the_main_record(db, monkeypatch):
+    db.save_performer_link_group([cand(A), cand(B)], A, None)
+    [match] = _face_matches(_recognizer(db.get_performer_links()), monkeypatch, [B], distance=0.25)
+    assert (match.universal_id, match.combined_score) == (A, 0.25)
+
+
+def test_library_match_is_not_replaced(db, monkeypatch):
+    from types import SimpleNamespace
+    db.save_performer_link_group([cand(A), cand("local:5")], A, "5")
+    r = _recognizer(db.get_performer_links())
+    r.local_performer_index = SimpleNamespace(index=None, mapping={"5": {"name": "Jane"}})
+    assert [m.universal_id for m in _face_matches(r, monkeypatch, ["local:5"])] == ["local:5"]
+
+
+def test_removed_links_stop_applying(db, monkeypatch):
+    from scene_matcher import _recognizer_link_index
+    group = db.save_performer_link_group([cand(A), cand(B)], A, None)
+    r = _recognizer(db.get_performer_links())
+    assert A in _recognizer_link_index(r)[B]
+    db.delete_performer_link_group(group)
+    r.apply_user_links(db.get_performer_links())
+    assert B not in _recognizer_link_index(r)
+    assert [m.universal_id for m in _face_matches(r, monkeypatch, [B])] == [B]
+
+
+def test_dataset_links_survive_user_links(db):
+    db.save_performer_link_group([cand(A), cand(B)], A, None)
+    r = _recognizer(db.get_performer_links(), dataset_links={B: [C], C: [B]})
+    assert set(r.performer_link_index[B]) == {A, C} and r.dataset_link_index[B] == [C]
+    assert set(r.performer_link_index[C]) == {A, B} and r.user_link_main[C] == A
+
+
+def test_candidate_the_dataset_links_to_a_merged_record_joins_it(db):
+    db.save_performer_link_group([cand(A), cand(B)], A, None)
+    [only] = combine_candidates([cand(C, linked_universal_ids=[C, B])], db.get_performer_links())
+    assert only["key"] == A and only["member_keys"] == [C]
+
+
+def test_user_links_can_be_ignored(db, monkeypatch):
+    from matching import MatchingConfig
+    db.save_performer_link_group([cand(A), cand(B)], A, None)
+    r = _recognizer(db.get_performer_links())
+    config = MatchingConfig(apply_user_links=False)
+    assert [m.universal_id for m in _face_matches(r, monkeypatch, [B, A], config)] == [B, A]

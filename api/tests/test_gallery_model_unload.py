@@ -121,3 +121,27 @@ def test_a_bad_image_does_not_affect_the_others(scan):
 def test_empty_gallery_is_complete(scan):
     run, log, _ = scan
     assert not run([]).incomplete and log == []
+
+
+def test_dataset_duplicates_are_one_performer_across_images(scan):
+    run, _, _ = scan
+    assert len(run([0, 1, 0, 1]).performers) == 2
+
+    links = {"stashdb.org:p0": ["stashdb.org:p1"], "stashdb.org:p1": ["stashdb.org:p0"]}
+    router._recognizer.dataset_link_index = links
+    router._recognizer.local_catalogue_link_index = {}
+    [performer] = run([0, 1, 0, 1]).performers
+    assert performer.image_count == 4 and set(performer.member_ids) == {"p0", "p1"}
+    assert set(performer.linked_universal_ids) == {"stashdb.org:p0", "stashdb.org:p1"}
+
+
+def test_gallery_scan_ignores_user_links(scan):
+    run, _, _ = scan
+    run([0])
+    configs = []
+    original = router._recognizer.recognize_face_v2
+    router._recognizer.recognize_face_v2 = lambda face, config, embedding: (
+        configs.append(config), original(face, config, embedding))[1]
+    router._recognizer.performer_link_index = {"stashdb.org:p0": ["stashdb.org:p1"]}
+    assert len(run([0, 1, 0, 1]).performers) == 2
+    assert configs and not any(c.apply_user_links for c in configs)

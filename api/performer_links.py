@@ -39,7 +39,8 @@ def combine_candidates(candidates: list[dict], links: list[dict]) -> list[dict]:
 
     parts: dict[tuple, list[dict]] = {}
     for c in candidates:
-        link = link_of.get(c["key"])
+        # Also through a record the dataset lists as the same person
+        link = next((link_of[u] for u in [c["key"], *(c.get("linked_universal_ids") or [])] if u in link_of), None)
         parts.setdefault((link["group_id"] if link else c["key"], c.get("status")), []).append(c)
 
     result = []

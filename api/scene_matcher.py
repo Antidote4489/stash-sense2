@@ -20,27 +20,28 @@ from recognizer import FaceRecognizer, PerformerMatch, RecognitionResult
 logger = logging.getLogger(__name__)
 
 
-def _recognizer_link_index(recognizer) -> dict[str, list[str]]:
+def _recognizer_link_index(recognizer, user_links: bool = True) -> dict[str, list[str]]:
     """performer_link_index (stash-sense2-data-gen's own linked-duplicate
     groups) merged with local_catalogue_link_index (this sidecar's own
     local-performer-to-catalogue-url links, see matching.py's
     build_local_catalogue_link_index) -- everything downstream that
     already consults performer_link_index (_link_key/_canonical_identity)
     picks up both signals through this one merged dict, no other call
-    site needs to change."""
-    plink = getattr(recognizer, "performer_link_index", None) or {}
+    site needs to change. Without user_links, the user's own merges (recognizer.apply_user_links) are left out."""
+    plink = getattr(recognizer, "performer_link_index" if user_links else "dataset_link_index", None) or {}
     local = getattr(recognizer, "local_catalogue_link_index", None) or {}
     # The merge walks every linked performer (~130k) and normalizes thousands of URLs -- ~220 ms, and it only depends on
     # these two dicts, yet it ran once per scene (over half the cost of re-matching a cached scene). Cached on the
     # recognizer, keyed by the identity of both source dicts: the local one is REPLACED (never edited in place) whenever
     # the local index reloads and the data-gen one is built once at load, so a different object means a new merge. The
     # cache holds the dicts themselves, so their ids cannot be recycled while it is in use. Callers only read the result.
-    cached = getattr(recognizer, "_merged_link_index_cache", None)
+    slot = "_merged_link_index_cache" if user_links else "_merged_dataset_link_index_cache"
+    cached = getattr(recognizer, slot, None)
     if cached is not None and cached[0] is plink and cached[1] is local:
         return cached[2]
     merged = merge_link_indexes(plink, local)
     try:
-        recognizer._merged_link_index_cache = (plink, local, merged)
+        setattr(recognizer, slot, (plink, local, merged))
     except AttributeError:   # a recognizer stand-in that refuses new attributes just skips the cache
         pass
     return merged
@@ -165,6 +166,8 @@ def _endpoint_rank(universal_id: Optional[str], endpoint_priority_domains: list[
     iafd) ranks last, tied at len(endpoint_priority_domains)."""
     if universal_id and universal_id.startswith("local:"):
         return -1
+    if universal_id in endpoint_priority_domains:  # the main record of a user merge
+        return endpoint_priority_domains.index(universal_id)
     domain = _extract_endpoint_domain(universal_id) if universal_id else None
     if domain in endpoint_priority_domains:
         return endpoint_priority_domains.index(domain)

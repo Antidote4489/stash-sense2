@@ -1,4 +1,4 @@
-"""Tests for FaceRecognizer._endpoint_priority_domains() (recognizer.py).
+"""Tests for FaceRecognizer._configured_endpoint_domains() (recognizer.py).
 
 Regression coverage: an ordinary deployment with real stash-box
 connections configured but no explicit save via the separate Endpoint
@@ -46,7 +46,7 @@ class TestEndpointPriorityDomainsFallback:
 
         with patch.object(recognizer, "get_connection_manager", return_value=conn_mgr), \
              patch.object(recommendations_router, "get_rec_db", return_value=rec_db):
-            domains = FaceRecognizer._endpoint_priority_domains(SimpleNamespace())
+            domains = FaceRecognizer._configured_endpoint_domains(SimpleNamespace())
 
         assert domains == ["stashdb.org", "theporndb.net"]
 
@@ -63,7 +63,7 @@ class TestEndpointPriorityDomainsFallback:
 
         with patch.object(recognizer, "get_connection_manager", return_value=conn_mgr), \
              patch.object(recommendations_router, "get_rec_db", return_value=rec_db):
-            domains = FaceRecognizer._endpoint_priority_domains(SimpleNamespace())
+            domains = FaceRecognizer._configured_endpoint_domains(SimpleNamespace())
 
         assert domains == ["theporndb.net", "stashdb.org"]
 
@@ -83,7 +83,7 @@ class TestEndpointPriorityDomainsFallback:
 
         with patch.object(recognizer, "get_connection_manager", return_value=conn_mgr), \
              patch.object(recommendations_router, "get_rec_db", return_value=rec_db):
-            domains = FaceRecognizer._endpoint_priority_domains(SimpleNamespace())
+            domains = FaceRecognizer._configured_endpoint_domains(SimpleNamespace())
 
         assert domains == ["javstash.org", "stashdb.org", "theporndb.net"]
 
@@ -100,7 +100,7 @@ class TestEndpointPriorityDomainsFallback:
 
         with patch.object(recognizer, "get_connection_manager", return_value=conn_mgr), \
              patch.object(recommendations_router, "get_rec_db", return_value=rec_db):
-            domains = FaceRecognizer._endpoint_priority_domains(SimpleNamespace())
+            domains = FaceRecognizer._configured_endpoint_domains(SimpleNamespace())
 
         assert domains == ["stashdb.org"]
 
@@ -109,6 +109,6 @@ class TestEndpointPriorityDomainsFallback:
         conn_mgr.get_connections.side_effect = RuntimeError("boom")
 
         with patch.object(recognizer, "get_connection_manager", return_value=conn_mgr):
-            domains = FaceRecognizer._endpoint_priority_domains(SimpleNamespace())
+            domains = FaceRecognizer._configured_endpoint_domains(SimpleNamespace())
 
         assert domains == []

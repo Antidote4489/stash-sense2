@@ -309,6 +309,9 @@ class FaceRecognizer(FaceDetector):
             for group in performer_link_groups:
                 for uid in group:
                     self.performer_link_index[uid] = [other for other in group if other != uid]
+        # The user's own merges are added to performer_link_index by apply_user_links(); this stays as published.
+        self.dataset_link_index = self.performer_link_index
+        self.user_link_main: dict[str, str] = {}
 
         # universal_id -> that performer's own aliases (a stash-box
         # source's own alias_list). Optional, same tolerance as
@@ -431,6 +434,32 @@ class FaceRecognizer(FaceDetector):
         # (or stop matching) a catalogue candidate -- see
         # _rebuild_local_catalogue_link_index's own comment at __init__.
         self._rebuild_local_catalogue_link_index()
+
+    def apply_user_links(self, links: list[dict]) -> None:
+        """Treat records the user merged (RecommendationsDB.get_performer_links) as one person. Replaces
+        performer_link_index instead of editing it: scene_matcher caches by object identity."""
+        members: dict[int, set[str]] = {}
+        mains: dict[int, str] = {}
+        for link in links:
+            uid = link["universal_id"]
+            # Including what the dataset links to it, or those records would only be half connected
+            members.setdefault(link["group_id"], set()).update([uid, *self.dataset_link_index.get(uid, [])])
+            if link["is_main"]:
+                mains[link["group_id"]] = uid
+        self.user_link_main = {uid: mains[g] for g, uids in members.items() if g in mains for uid in uids}
+        self.performer_link_index = {
+            **self.dataset_link_index, **{uid: sorted(uids - {uid}) for uids in members.values() for uid in uids},
+        }
+
+    def _to_user_main(self, matches: list["PerformerMatch"]) -> list["PerformerMatch"]:
+        """Show a match with a merged record as its main record. A library performer stays: it needs no action."""
+        result: dict[str, PerformerMatch] = {}
+        for match in matches:
+            main = self.user_link_main.get(match.universal_id)
+            if main and main != match.universal_id and not match.local_performer_id:
+                match = self.build_linked_substitute_match(main, match) or match
+            result.setdefault(match.universal_id, match)
+        return list(result.values())
 
     def _rebuild_local_catalogue_link_index(self) -> None:
         from matching import build_local_catalogue_link_index
@@ -599,6 +628,11 @@ class FaceRecognizer(FaceDetector):
         )
 
     def _endpoint_priority_domains(self) -> list[str]:
+        """What to prefer among linked records: the main records of the user's own merges, then the configured
+        stash-boxes. The rank functions look for a full universal id first, then for its domain."""
+        return [*dict.fromkeys(self.user_link_main.values()), *self._configured_endpoint_domains()]
+
+    def _configured_endpoint_domains(self) -> list[str]:
         """Current effective stash-box endpoint priority order (Settings >
         ... > Endpoint priority), as a list of domains (e.g. ["stashdb.org",
         "theporndb.net", ...]) matching a universal_id's own endpoint
@@ -694,8 +728,9 @@ class FaceRecognizer(FaceDetector):
             local_index=local_index.index if local_index else None,
             local_performers_mapping=local_index.mapping if local_index else None,
             face_yaw=self.face_yaw,
-            performer_link_index=self.performer_link_index,
-            endpoint_priority_domains=self._endpoint_priority_domains(),
+            performer_link_index=self.performer_link_index if config.apply_user_links else self.dataset_link_index,
+            endpoint_priority_domains=(
+                self._endpoint_priority_domains() if config.apply_user_links else self._configured_endpoint_domains()),
             aliases=self.aliases,
             prefer_western_names=prefer_western_names,
         )
@@ -736,6 +771,8 @@ class FaceRecognizer(FaceDetector):
                 linked_universal_ids=fields["linked_universal_ids"],
             ))
 
+        if config.apply_user_links and self.user_link_main:
+            matches = self._to_user_main(matches)
         return matches, result, embedding
 
     def recognize_image(

@@ -57,6 +57,10 @@ class MatchingConfig:
     yaw_penalty_threshold: float = 45.0
     yaw_penalty_at_90: float = 0.5
 
+    # Whether records the user merged count as one person (recognizer.apply_user_links). Off for gallery scans: their
+    # stored results are combined when read, so that removing a merge separates them again.
+    apply_user_links: bool = True
+
 
 DEFAULT_CONFIG = MatchingConfig()
 
@@ -688,6 +692,8 @@ def collapse_linked_candidates(
         domain = _extract_endpoint_domain(resolved_uid)
         if domain == "local":
             return LOCAL_RANK
+        if resolved_uid in endpoint_priority_domains:  # the main record of a user merge
+            return endpoint_priority_domains.index(resolved_uid)
         if domain in endpoint_priority_domains:
             return endpoint_priority_domains.index(domain)
         return len(endpoint_priority_domains)  # no configured stashbox endpoint -- lowest priority
