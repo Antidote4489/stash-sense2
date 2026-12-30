@@ -31,16 +31,22 @@ def _gallery_title(gallery: dict) -> str:
     return gallery.get("title") or os.path.basename(path) or f"Gallery {gallery['id']}"
 
 
-def _candidate(performer, status: str) -> dict:
+_COPIED_FIELDS = (
+    "universal_id", "name", "original_name", "disambiguation", "endpoint", "confidence", "image_count", "image_ids",
+    "country", "image_url", "local_performer_id", "source", "catalogue_url", "profile_url", "member_ids",
+    "linked_universal_ids",
+)
+
+
+def candidate_from_result(performer: dict, status: str = "pending") -> dict:
+    """A recommendation's candidate from a performer of a gallery result (GalleryPerformerResult as a dict)."""
     return {
-        "key": performer.universal_id,
+        # Results stored by old versions may lack universal_id
+        "key": performer.get("universal_id") or f"{performer.get('endpoint') or 'stashdb.org'}:{performer['performer_id']}",
         "status": status,
-        "stashdb_id": performer.performer_id,
-        "distance": performer.best_distance,
-        **performer.model_dump(include={
-            "universal_id", "name", "original_name", "disambiguation", "endpoint", "confidence", "image_count",
-            "image_ids", "country", "image_url", "local_performer_id", "source", "catalogue_url", "profile_url",
-        }),
+        "stashdb_id": performer["performer_id"],
+        "distance": performer["best_distance"],
+        **{field: performer.get(field) for field in _COPIED_FIELDS},
     }
 
 
@@ -180,7 +186,7 @@ class GalleryFaceMatchAnalyzer(BaseAnalyzer):
             c["key"] for c in existing.details["candidates"] if c["status"] == "dismissed"
         } if pending else set()
         candidates = [
-            _candidate(p, "dismissed" if p.universal_id in dismissed else "pending") for p in result.performers
+            candidate_from_result(p.model_dump(), "dismissed" if p.universal_id in dismissed else "pending") for p in result.performers
         ]
         if not any(c["status"] == "pending" for c in candidates):
             if pending and not result.incomplete:

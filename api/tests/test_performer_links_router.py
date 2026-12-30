@@ -1,0 +1,213 @@
+"""Merging gallery matches of one person, and removing that connection again."""
+
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from fastapi import HTTPException
+
+import performer_links_router as plr
+import recommendations_router as rr
+from recommendations_db import RecommendationsDB
+
+A, A2, B, F = "stashdb.org:a", "stashdb.org:a2", "pornbox:b", "fansdb.cc:f"
+
+
+def performer(uid, **kw):
+    endpoint, id_ = uid.split(":")
+    return {"performer_id": id_, "universal_id": uid, "endpoint": endpoint, "name": f"Name {id_}", "best_distance": 0.3,
+            "avg_distance": 0.3, "confidence": 0.7, "image_count": 2, "image_ids": ["1", "2"],
+            "source": endpoint if "." not in endpoint and endpoint != "local" else None,
+            "profile_url": f"https://of.com/{id_}" if "." not in endpoint else None, **kw}
+
+
+def library(id_, stash_ids=(), **kw):
+    return {"id": id_, "name": f"Library {id_}", "alias_list": [], "urls": [], "tag_ids": [], "country": None,
+            "image_path": f"http://stash/performer/{id_}/image?t=1",
+            "stash_ids": [{"endpoint": f"https://{s.split(':')[0]}/graphql", "stash_id": s.split(":")[1]} for s in stash_ids],
+            **kw}
+
+
+@pytest.fixture
+def env(tmp_path):
+    """env.library: the performers in Stash; env.log: what was changed there, in order."""
+    db = RecommendationsDB(tmp_path / "test.db")
+    env = MagicMock(db=db, library={}, log=[], reachable=True)
+    env.save_result = lambda *performers: db.save_gallery_result("1", {"performers": list(performers)})
+
+    async def update(id_, **fields):
+        env.log.append(("update", id_, fields))
+        env.library[id_].update(fields)
+
+    async def merge(sources, destination):
+        env.log.append(("merge", sources, destination))
+
+    async def destroy(id_):
+        env.log.append(("destroy", id_))
+        del env.library[id_]
+
+    stash = env.stash = MagicMock(base_url="http://stash")
+    stash.update_performer, stash.merge_performers, stash.destroy_performer = update, merge, destroy
+
+    async def load(_, id_):
+        return env.library.get(str(id_))
+
+    async def linked(_, kind, endpoint, stash_id):
+        return next((p for p in env.library.values() if {"endpoint": endpoint, "stash_id": stash_id} in p["stash_ids"]), None)
+
+    client = MagicMock(get_performer=AsyncMock(side_effect=lambda id_: {
+        "name": f"Name {id_}", "birth_date": "1995-03-02", "urls": [{"url": f"https://x.com/{id_}"}]}))
+    mgr = MagicMock()
+    mgr.get_client.side_effect = lambda e: client if env.reachable else None
+    mgr.get_endpoint_url.side_effect = lambda e: f"https://{e}/graphql"
+    with patch.object(rr, "rec_db", db), patch.object(rr, "stash_client", stash), \
+         patch.object(plr, "load_library_performer", load), \
+         patch.object(plr, "_find_linked_entity_by_stash_id", linked), \
+         patch.object(plr, "_update_local_index", MagicMock()), \
+         patch("stashbox_connection_manager.get_connection_manager", return_value=mgr):
+        yield env
+
+
+def merge(*keys, main=None, **kw):
+    return plr.merge(plr.MergeRequest(gallery_id="1", keys=list(keys), main_key=main or keys[0], **kw))
+
+
+async def test_merging_remote_records_only_links_them(env):
+    env.save_result(performer(A), performer(B))
+    assert await merge(A, B) == {"success": True, "missing_sources": []}
+    assert [(link["universal_id"], link["is_main"]) for link in env.db.get_performer_links()] == [(A, 1), (B, 0)]
+    assert env.log == []
+
+
+@pytest.mark.parametrize("case", ["two cards", "library performer", "earlier merge", "library performer of an earlier merge"])
+async def test_two_stashdb_ids_are_refused(env, case):
+    env.save_result(performer(A), performer(A2), performer(B), performer(F, local_performer_id="7"))
+    keys = [A, B]
+    if case == "two cards":
+        keys = [A, A2]
+    elif case == "library performer":
+        env.library["7"] = library("7", [A2])
+        keys = [A, F]
+    elif case == "earlier merge":
+        await merge(A2, B)
+    else:
+        env.library["7"] = library("7", [A2])
+        env.db.save_performer_link_group([performer(B, key=B)], B, "7")
+    before = env.db.get_performer_links()
+    with pytest.raises(HTTPException) as e:
+        await merge(*keys)
+    assert e.value.status_code == 409 and "StashDB" in e.value.detail
+    assert env.db.get_performer_links() == before and env.log == []
+
+
+async def test_same_stashdb_id_on_both_sides_is_allowed(env):
+    env.library["7"] = library("7", [A])
+    env.save_result(performer(A), performer("local:7", local_performer_id="7"))
+    assert (await merge(A, "local:7"))["success"]
+
+
+async def test_library_performer_is_filled_at_once(env):
+    env.library["7"] = library("7", [A], urls=["https://mine"])
+    env.save_result(performer(A), performer(B, country="CZ"))
+    assert (await merge(A, B))["success"]
+    p = env.library["7"]
+    assert (p["birthdate"], p["country"]) == ("1995-03-02", "CZ")
+    assert p["urls"] == ["https://mine", "https://x.com/a", "https://of.com/b"]
+    assert {link["local_performer_id"] for link in env.db.get_performer_links()} == {"7"}
+
+
+async def test_unreachable_source_still_merges(env):
+    env.library["7"] = library("7", [A])
+    env.save_result(performer(A), performer(F))
+    env.reachable = False
+    assert (await merge(A, F))["missing_sources"] == ["stashdb.org", "fansdb.cc"]
+    assert len(env.db.get_performer_links()) == 2
+
+
+async def test_two_library_performers_need_confirmation(env):
+    env.library.update({"7": library("7", [A]), "8": library("8", birthdate="1990-01-01", details="Hi")})
+    env.save_result(performer(A), performer("local:8", local_performer_id="8"))
+    result = await merge(A, "local:8")
+    assert result["needs_confirmation"] and result["keep"]["id"] == "7" and [p["id"] for p in result["remove"]] == ["8"]
+    assert env.log == [] and env.db.get_performer_links() == []
+
+    assert (await merge(A, "local:8", confirm_library_merge=True))["success"]
+    assert [entry[0] for entry in env.log][:3] == ["update", "merge", "destroy"]
+    assert env.log[1] == ("merge", ["8"], "7")
+    assert env.library["7"]["details"] == "Hi" and "8" not in env.library
+
+
+@pytest.mark.parametrize("failing", ["update_performer", "merge_performers"])
+async def test_failed_library_merge_deletes_nothing(env, failing):
+    env.library.update({"7": library("7", [A]), "8": library("8", details="Hi")})
+    env.save_result(performer(A), performer("local:8", local_performer_id="8"))
+    setattr(env.stash, failing, AsyncMock(side_effect=RuntimeError("Stash is down")))
+    with pytest.raises(HTTPException) as e:
+        await merge(A, "local:8", confirm_library_merge=True)
+    assert e.value.status_code == 502
+    assert set(env.library) == {"7", "8"} and env.db.get_performer_links() == []
+
+
+async def test_remove_takes_back_only_what_was_added(env):
+    env.library["7"] = library("7", [A], urls=["https://of.com/b/"])
+    env.save_result(performer(A), performer(B, catalogue_url="https://pornbox.com/b"), performer(F))
+    await merge(A, B, F)
+    assert len(env.library["7"]["stash_ids"]) == 2
+    [group] = (await plr.list_links())["groups"]
+    assert [r["key"] for r in group["records"]] == [A, B, F]
+
+    await plr.remove(plr.RemoveRequest(group_id=group["group_id"]))
+    p = env.library["7"]
+    assert p["urls"] == ["https://of.com/b/", "https://x.com/a", "https://x.com/f"]
+    assert [s["stash_id"] for s in p["stash_ids"]] == ["a"] and p["birthdate"] == "1995-03-02"
+    assert env.db.get_performer_links() == []
+
+
+async def test_filling_twice_keeps_track_of_what_was_added(env):
+    env.library["7"] = library("7", [A])
+    env.save_result(performer(A), performer(B))
+    await merge(A, B)
+    await plr.apply_group(env.stash, env.db, B, "7")
+    added = {link["universal_id"]: link["added"].get("urls") for link in env.db.get_performer_links()}
+    assert added[B] == ["https://of.com/b"]
+
+
+async def test_remove_works_when_the_performer_is_gone(env):
+    env.library["7"] = library("7", [A])
+    env.save_result(performer(A), performer(B))
+    await merge(A, B)
+    env.library.clear()
+    [group] = (await plr.list_links())["groups"]
+    assert (await plr.remove(plr.RemoveRequest(group_id=group["group_id"])))["success"]
+
+
+async def test_failed_removal_keeps_the_connection(env):
+    env.library["7"] = library("7", [A])
+    env.save_result(performer(A), performer(B))
+    await merge(A, B)
+    env.stash.update_performer = AsyncMock(side_effect=RuntimeError("down"))
+    [group] = (await plr.list_links())["groups"]
+    with pytest.raises(HTTPException) as e:
+        await plr.remove(plr.RemoveRequest(group_id=group["group_id"]))
+    assert e.value.status_code == 502 and len(env.db.get_performer_links()) == 2
+
+
+async def test_compare(env):
+    env.library["7"] = library("7", [A2], country="US")
+    env.save_result(performer(B, country="CZ", local_performer_id="7"), performer(A))
+    result = await plr.compare(plr.CompareRequest(gallery_id="1", keys=[B, A]))
+    assert result["default_main"] == A and "StashDB" in result["conflict"]
+    in_library, remote = result["records"]
+    assert in_library["is_library"] and in_library["fields"]["country"] == "US"
+    assert not remote["is_library"] and remote["fields"]["birthdate"] == "1995-03-02" and remote["reached"]
+    assert (await plr.compare(plr.CompareRequest(gallery_id="1", keys=[A])))["conflict"] is None
+
+
+async def test_unknown_keys_are_refused(env):
+    env.save_result(performer(A), performer(B))
+    for keys in ([A], [A, "pornbox:nope"]):
+        with pytest.raises(HTTPException) as e:
+            await merge(*keys)
+        assert e.value.status_code == 422
+    with pytest.raises(HTTPException) as e:
+        await merge(A, B, main=F)
+    assert e.value.status_code == 422

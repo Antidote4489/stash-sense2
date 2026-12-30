@@ -1,0 +1,366 @@
+"""Merging records of one person from different sources, starting from a gallery's matches (see performer_links.py)."""
+
+import base64
+import logging
+import os
+from pathlib import Path
+from typing import Optional
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+
+from local_performer_index import (
+    LocalPerformerIndex, extract_stash_ids, performer_metadata, stash_image_fetch_url,
+)
+from performer_data import gap_fields, has_photo, load_library_performer, load_record_data, stash_id_key
+from performer_links import combine_candidates, default_main, stashdb_uids
+from rate_limiter import user_is_waiting
+from recommendations_router import _find_linked_entity_by_stash_id, get_rec_db, get_stash_client
+from stashbox_utils import normalize_url_for_compare
+
+logger = logging.getLogger(__name__)
+router = APIRouter(prefix="/performer-links", tags=["performer-links"])
+
+STASHDB_CONFLICT = (
+    "These are two different performers on StashDB. If they are the same person, that has to be fixed on StashDB."
+)
+
+
+class CompareRequest(BaseModel):
+    gallery_id: str
+    keys: list[str] = Field(min_length=1)
+
+
+class MergeRequest(BaseModel):
+    gallery_id: str
+    keys: list[str] = Field(min_length=1)
+    main_key: str
+    confirm_library_merge: bool = False
+
+
+class ApplyRequest(BaseModel):
+    performer_id: str
+    key: str
+
+
+class RemoveRequest(BaseModel):
+    group_id: int
+
+
+def gallery_candidates(db, gallery_id: str) -> list[dict]:
+    """Every record found in a gallery, not combined."""
+    from analyzers.gallery_face_match import candidate_from_result
+    result, _ = db.get_gallery_result(gallery_id)
+    if result:
+        return [candidate_from_result(p) for p in result["performers"]]
+    rec = db.get_recommendation_for_target("gallery_face_match", "gallery", gallery_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="This gallery has no stored result. Scan it again.")
+    return rec.details["candidates"]
+
+
+def _chosen_records(db, gallery_id: str, keys: list[str]) -> list[dict]:
+    """The records behind the chosen cards, including everything they were merged with before."""
+    links = db.get_performer_links()
+    raw = gallery_candidates(db, gallery_id)
+    raw = [{**c, "status": None} for c in raw]
+    found = {c["key"]: c for c in raw}
+    # Also by a record's own key, for a page that was opened before it was merged
+    cards = {k: c for c in combine_candidates(raw, links) for k in (c["key"], *c["member_keys"])}
+    if any(k not in cards for k in keys):
+        raise HTTPException(status_code=422, detail="A chosen performer is not in this gallery's results")
+    chosen = {}
+    for key in keys:
+        members = [found[k] for k in cards[key]["member_keys"]]
+        chosen.update({m["key"]: dict(m) for m in members})
+        # Groups are found through these ids too, see combine_candidates
+        ids = {u for m in members for u in (m["key"], *(m.get("linked_universal_ids") or []))}
+        groups = {link["group_id"] for link in links if link["universal_id"] in ids}
+        for link in links:
+            if link["group_id"] in groups:
+                record = chosen.setdefault(link["universal_id"], dict(link["record"]))
+                record["local_performer_id"] = link["local_performer_id"] or record.get("local_performer_id")
+    return list(chosen.values())
+
+
+async def _library_performers(stash, records: list[dict]) -> dict[str, dict]:
+    """{record key: its performer in the library}, for those that have one."""
+    from stashbox_connection_manager import get_connection_manager
+    result, loaded = {}, {}
+    for r in records:
+        performer_id = r.get("local_performer_id")
+        if not performer_id and r["key"].startswith("local:"):
+            performer_id = r["key"].split(":", 1)[1]
+        if not performer_id and not r.get("source"):
+            domain, stash_id = r["key"].split(":", 1)
+            endpoint = get_connection_manager().get_endpoint_url(domain) or domain
+            performer_id = (await _find_linked_entity_by_stash_id(stash, "performer", endpoint, stash_id) or {}).get("id")
+        if performer_id:
+            performer_id = str(performer_id)
+            if performer_id not in loaded:
+                loaded[performer_id] = await load_library_performer(stash, performer_id)
+            if loaded[performer_id]:
+                result[r["key"]] = loaded[performer_id]
+    return result
+
+
+def _stashdb_conflict(records: list[dict], library: dict[str, dict]) -> Optional[str]:
+    """Whether two different StashDB performers are involved. Ids the dataset itself lists as one person count as one."""
+    people: list[set[str]] = []
+    id_sets = [stashdb_uids([r]) for r in records]
+    for performer in library.values():
+        stash_id = extract_stash_ids(performer).get("stashdb.org")
+        id_sets.append({f"stashdb.org:{stash_id}"} if stash_id else set())
+    for ids in filter(None, id_sets):
+        same = [p for p in people if p & ids]
+        people = [p for p in people if not p & ids] + [ids.union(*same)]
+    return STASHDB_CONFLICT if len(people) > 1 else None
+
+
+async def _fill(stash, performer: dict, records: list[dict]) -> tuple[list[str], dict[str, dict]]:
+    """Fill a library performer's gaps from these records, in this order. Returns the sources that could not be reached,
+    and per record which stash-box ids and profile URLs it added."""
+    sources, missing, added = [], [], {}
+    known_ids = {stash_id_key(i) for i in performer.get("stash_ids") or []}
+    known_urls = {normalize_url_for_compare(u) for u in performer.get("urls") or []}
+    for r in records:
+        fields, reached = await load_record_data(r)
+        sources.append(fields)
+        if not reached:
+            missing.append(r.get("endpoint") or r["key"].split(":", 1)[0])
+        new = {
+            "stash_ids": [i for i in fields.get("stash_ids") or [] if stash_id_key(i) not in known_ids],
+            "urls": [u for u in dict.fromkeys((r.get("profile_url"), r.get("catalogue_url")))
+                     if u and normalize_url_for_compare(u) not in known_urls],
+        }
+        known_ids.update(stash_id_key(i) for i in new["stash_ids"])
+        known_urls.update(normalize_url_for_compare(u) for u in new["urls"])
+        added[r["key"]] = new
+    await _update(stash, performer, gap_fields(performer, sources))
+    return list(dict.fromkeys(missing)), added
+
+
+async def _update(stash, performer: dict, fields: dict) -> None:
+    if not fields:
+        return
+    try:
+        await stash.update_performer(performer["id"], **fields)
+    except RuntimeError as e:
+        # Stash downloads the photo itself, and some sites refuse that
+        if "image" not in fields or "image" not in str(e).lower():
+            raise
+        logger.warning("Performer %s: could not set the photo %s: %s", performer["id"], fields["image"], e)
+        fields = {k: v for k, v in fields.items() if k != "image"}
+        if fields:
+            await stash.update_performer(performer["id"], **fields)
+
+
+async def _photo_data_uri(stash, performer: dict) -> Optional[str]:
+    """The photo itself: it is about to be deleted with its performer."""
+    if not has_photo(performer):
+        return None
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        key = getattr(stash, "api_key", "")
+        response = await client.get(
+            stash_image_fetch_url(performer["image_path"], stash), headers={"ApiKey": key} if key else {})
+        response.raise_for_status()
+    kind = response.headers.get("content-type", "image/jpeg")
+    return f"data:{kind};base64,{base64.b64encode(response.content).decode()}"
+
+
+async def _merge_library_performers(stash, keep: dict, others: list[dict]) -> dict:
+    """Move everything of `others` to `keep` and delete them. Returns `keep` as it is now."""
+    for other in others:
+        source = {**other, "image": None}
+        if not has_photo(keep):
+            source["image"] = await _photo_data_uri(stash, other)
+        await _update(stash, keep, gap_fields(keep, [source]))
+        await stash.merge_performers([other["id"]], keep["id"])
+        # Only now, when nothing would be lost
+        await stash.destroy_performer(other["id"])
+        await _refresh_local_index(stash, other["id"])
+        keep = await load_library_performer(stash, keep["id"])
+    return keep
+
+
+def _update_local_index(performer_id: str, performer: Optional[dict]) -> None:
+    """Bring the library index in line right away; the hook that otherwise does it is optional."""
+    from config import DatabaseConfig
+    db_config = DatabaseConfig(data_dir=Path(os.environ.get("DATA_DIR", "./data")))
+    if not db_config.local_faces_json_path.exists():
+        return
+    index = LocalPerformerIndex(db_config.local_embedding_index_path, db_config.local_faces_json_path)
+    if int(performer_id) not in index:
+        return
+    if performer:
+        if not index.update_metadata(int(performer_id), performer_metadata(performer)):
+            return
+    else:
+        index.remove(int(performer_id))
+    index.save()
+    from main import refresh_local_performer_index
+    refresh_local_performer_index()
+
+
+async def _refresh_local_index(stash, performer_id: str) -> None:
+    try:
+        _update_local_index(performer_id, await load_library_performer(stash, performer_id))
+    except Exception as e:  # noqa: BLE001 -- the next Local Performer Sync catches up
+        logger.warning("Could not update performer %s in the local index: %s", performer_id, e)
+
+
+def _refresh_matcher() -> None:
+    from identification_router import refresh_user_links
+    refresh_user_links()
+
+
+def _group_of(links: list[dict], key: str) -> list[dict]:
+    group_id = next((link["group_id"] for link in links if link["universal_id"] == key), None)
+    return [link for link in links if link["group_id"] == group_id] if group_id is not None else []
+
+
+def _remember_added(db, group: list[dict], added: dict[str, dict]) -> None:
+    for link in group:
+        new, old = added.get(link["universal_id"]), link["added"]
+        if new and (new["stash_ids"] or new["urls"]):
+            db.set_performer_link_added(link["universal_id"], {
+                field: [*(old.get(field) or []), *(v for v in new[field] if v not in (old.get(field) or []))]
+                for field in ("stash_ids", "urls")
+            })
+
+
+async def apply_group(stash, db, key: str, performer_id: str) -> list[str]:
+    """Give a library performer the data of everything merged with `key`, and remember it as that person. Returns the
+    sources that could not be reached. Does nothing for a record that isn't merged."""
+    group = _group_of(db.get_performer_links(), key)
+    if not group:
+        return []
+    performer = await load_library_performer(stash, performer_id)
+    if not performer:
+        raise HTTPException(status_code=404, detail="Performer not found")
+    missing, added = await _fill(stash, performer, [link["record"] for link in group])
+    _remember_added(db, group, added)
+    db.set_performer_link_local(group[0]["group_id"], str(performer_id))
+    await _refresh_local_index(stash, performer_id)
+    return missing
+
+
+@router.get("")
+async def list_links():
+    """What the user merged, newest first."""
+    groups: dict[int, dict] = {}
+    for link in get_rec_db().get_performer_links():
+        group = groups.setdefault(link["group_id"], {
+            "group_id": link["group_id"], "created_at": link["created_at"],
+            "local_performer_id": link["local_performer_id"], "records": [],
+        })
+        group["records"].append(link["record"])
+    return {"groups": sorted(groups.values(), key=lambda g: -g["group_id"])}
+
+
+@router.post("/compare", dependencies=[Depends(user_is_waiting)])
+async def compare(request: CompareRequest):
+    """The data of the chosen records side by side."""
+    stash, db = get_stash_client(), get_rec_db()
+    records = _chosen_records(db, request.gallery_id, request.keys)
+    library = await _library_performers(stash, records)
+    result = []
+    for r in records:
+        fields, reached = await load_record_data(r)
+        performer = library.get(r["key"])
+        if performer:
+            kept = {k: v for k, v in performer.items() if k not in ("id", "image_path", "tag_ids")}
+            fields = {**kept, **gap_fields(performer, [fields])}
+            fields.pop("tag_ids", None)
+        fields.pop("image", None)
+        result.append({
+            "key": r["key"], "name": r.get("name"), "source": r.get("source") or r.get("endpoint"),
+            "image_url": r.get("image_url"), "member_id": r.get("stashdb_id"), "is_library": performer is not None,
+            "fields": fields, "reached": reached,
+        })
+    ranked = [{**r, "local_performer_id": library.get(r["key"], {}).get("id")} for r in records]
+    main = next((link["universal_id"] for link in db.get_performer_links()
+                 if link["is_main"] and any(r["key"] == link["universal_id"] for r in records)), None)
+    suggested = default_main(ranked)
+    if main and not suggested.startswith("stashdb.org:"):
+        suggested = main  # keep an earlier choice unless StashDB joins
+    return {"records": result, "default_main": suggested, "conflict": _stashdb_conflict(records, library)}
+
+
+@router.post("/merge", dependencies=[Depends(user_is_waiting)])
+async def merge(request: MergeRequest):
+    """Treat the chosen records as one person from now on, everywhere."""
+    stash, db = get_stash_client(), get_rec_db()
+    records = _chosen_records(db, request.gallery_id, request.keys)
+    main = next((r for r in records if r["key"] == request.main_key), None)
+    if main is None or len(records) < 2:
+        raise HTTPException(status_code=422, detail="Choose at least two performers, one of them as the main record")
+    records = [main, *(r for r in records if r is not main)]
+
+    library = await _library_performers(stash, records)
+    if conflict := _stashdb_conflict(records, library):
+        raise HTTPException(status_code=409, detail=conflict)
+
+    performers = list({p["id"]: p for r in records if (p := library.get(r["key"]))}.values())
+    keep, others = (performers[0], performers[1:]) if performers else (None, [])
+    if others and not request.confirm_library_merge:
+        return {
+            "success": False, "needs_confirmation": True, "keep": {"id": keep["id"], "name": keep["name"]},
+            "remove": [{"id": p["id"], "name": p["name"]} for p in others],
+        }
+
+    missing, added = [], {}
+    try:
+        if others:
+            keep = await _merge_library_performers(stash, keep, others)
+        if keep:
+            missing, added = await _fill(stash, keep, records)
+    except Exception as e:
+        logger.warning("Merging %s failed: %s", request.keys, e)
+        raise HTTPException(status_code=502, detail=f"Stash could not merge the performers: {e}") from e
+
+    db.save_performer_link_group(records, main["key"], keep["id"] if keep else None)
+    _remember_added(db, _group_of(db.get_performer_links(), main["key"]), added)
+    if keep:
+        await _refresh_local_index(stash, keep["id"])
+    _refresh_matcher()
+    return {"success": True, "missing_sources": missing}
+
+
+@router.post("/apply", dependencies=[Depends(user_is_waiting)])
+async def apply(request: ApplyRequest):
+    """For a performer that was just created or chosen for a merged match."""
+    return {
+        "success": True,
+        "missing_sources": await apply_group(get_stash_client(), get_rec_db(), request.key, request.performer_id),
+    }
+
+
+@router.post("/remove", dependencies=[Depends(user_is_waiting)])
+async def remove(request: RemoveRequest):
+    """Treat the records as separate people again. The ids and profile URLs the merge gave the library performer have to
+    go as well, because matching goes by them."""
+    stash, db = get_stash_client(), get_rec_db()
+    group = [link for link in db.get_performer_links() if link["group_id"] == request.group_id]
+    if not group:
+        raise HTTPException(status_code=404, detail="This connection no longer exists")
+    performer_id = group[0]["local_performer_id"]
+    ids = {stash_id_key(i) for link in group for i in link["added"].get("stash_ids") or []}
+    urls = {normalize_url_for_compare(u) for link in group for u in link["added"].get("urls") or []}
+    if performer_id and (ids or urls):
+        try:
+            performer = await load_library_performer(stash, performer_id)
+            if performer:
+                left_ids = [i for i in performer["stash_ids"] or [] if stash_id_key(i) not in ids]
+                left_urls = [u for u in performer["urls"] or [] if normalize_url_for_compare(u) not in urls]
+                await _update(stash, performer, {
+                    **({"stash_ids": left_ids} if len(left_ids) < len(performer["stash_ids"] or []) else {}),
+                    **({"urls": left_urls} if len(left_urls) < len(performer["urls"] or []) else {}),
+                })
+                await _refresh_local_index(stash, performer_id)
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Stash could not be updated: {e}") from e
+    db.delete_performer_link_group(request.group_id)
+    _refresh_matcher()
+    return {"success": True}

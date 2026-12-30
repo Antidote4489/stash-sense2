@@ -29,6 +29,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from config import DatabaseConfig
 from recognizer import FaceDetector, FaceRecognizer
+from performer_links_router import router as performer_links_router
 from recommendations_router import router as recommendations_router, init_recommendations, set_db_version
 import identification_router as identification_router_module
 from identification_router import router as identification_router, init_identification_router, update_identification_globals
@@ -577,6 +578,7 @@ app.include_router(identification_router)
 app.include_router(stashbox_router)
 app.include_router(database_health_router)
 app.include_router(recommendations_router)
+app.include_router(performer_links_router)
 app.include_router(settings_router)
 app.include_router(queue_router)
 app.include_router(model_router)
