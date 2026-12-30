@@ -18,6 +18,7 @@ import face_config
 from recommendations_db import Recommendation, RecommendationsDB
 from performer_data import stashbox_update_fields
 from performer_disambiguation import get_disambiguation
+from performer_links import combine_candidates, find_candidate
 from rate_limiter import user_is_waiting
 from stash_client_unified import StashClientUnified
 from analyzers import DuplicatePerformerAnalyzer, DuplicateSceneFilesAnalyzer, DuplicateScenesAnalyzer, UpstreamPerformerAnalyzer, UpstreamTagAnalyzer, UpstreamStudioAnalyzer, UpstreamSceneAnalyzer
@@ -1336,6 +1337,12 @@ async def list_recommendations(
                 offset=offset,
             )
 
+    if any(r.type == "gallery_face_match" for r in recs):
+        links = db.get_performer_links()
+        for r in recs:
+            if r.type == "gallery_face_match":
+                r.details["candidates"] = combine_candidates(r.details["candidates"], links)
+
     return RecommendationListResponse(
         recommendations=[
             RecommendationResponse(
@@ -1452,6 +1459,8 @@ async def get_recommendation(rec_id: int):
             raise HTTPException(status_code=404, detail="Recommendation not found")
         await _enrich_scene_face_match_candidates_with_local_links(stash, rec.details["candidates"])
     elif rec.type == "gallery_face_match":
+        from performer_links_router import view_candidates
+        rec.details["candidates"] = await view_candidates(db, rec.details["candidates"])
         await _enrich_scene_face_match_candidates_with_local_links(stash, rec.details["candidates"])
 
     return RecommendationResponse(
@@ -1521,6 +1530,10 @@ def _undismiss_recommendation_by_id(db: RecommendationsDB, rec_id: int) -> None:
     # is_dismissed() pre-check (BaseAnalyzer.create_recommendation) would
     # keep silently skipping a fresh recommendation for this exact target.
     db.undismiss(rec.type, rec.target_type, rec.target_id)
+    if rec.type == "gallery_face_match":
+        # Dismissing the last performer dismissed the gallery; it is open again now
+        db.set_gallery_dismissed(
+            rec.target_id, [c["key"] for c in rec.details["candidates"] if c["status"] == "pending"], False)
 
 
 # ==================== Analysis Endpoints ====================
@@ -4953,8 +4966,11 @@ async def accept_gallery_face_matches(request: AcceptGalleryFaceMatchesRequest):
     stash = get_stash_client()
     db = get_rec_db()
     rec = _get_pending_gallery_face_match(db, request.recommendation_id)
-    candidates = {c["key"]: c for c in rec.details["candidates"] if c["status"] == "pending"}
-    selections = [s for s in request.selections if s.key in candidates]
+    from performer_links_router import apply_group, view_candidates
+    # What is stored stays per record; only the statuses are written back
+    combined = await view_candidates(db, rec.details["candidates"])
+    candidates = {s.key: c for s in request.selections if (c := find_candidate(combined, s.key, "pending"))}
+    selections = list({id(candidates[s.key]): s for s in request.selections if s.key in candidates}.values())
     if not selections:
         raise HTTPException(status_code=422, detail="No valid pending selections to accept")
 
@@ -4991,6 +5007,11 @@ async def accept_gallery_face_matches(request: AcceptGalleryFaceMatchesRequest):
     if ambiguous:
         return {"success": False, "ambiguous": ambiguous}
 
+    missing_sources = []
+    for candidate, performer_id in accepted:
+        if candidate["merged"]:
+            missing_sources += await apply_group(stash, db, candidate["key"], performer_id)
+
     await stash.add_performers_to_gallery(rec.target_id, list(dict.fromkeys(pid for _, pid in accepted)))
     if request.tag_images:
         # Images deleted since the scan would fail the whole update
@@ -5001,12 +5022,15 @@ async def accept_gallery_face_matches(request: AcceptGalleryFaceMatchesRequest):
             )
 
     for candidate, performer_id in accepted:
-        candidate["status"] = "accepted"
-        candidate["local_performer_id"] = performer_id
+        for stored in rec.details["candidates"]:
+            if stored["status"] == "pending" and stored["key"] in candidate["member_keys"]:
+                stored["status"] = "accepted"
+                stored["local_performer_id"] = performer_id
     db.update_recommendation_details(rec.id, rec.details)
     return {
         "success": True, "status": _close_gallery_face_match_if_decided(db, rec),
         "local_performer_ids": {candidate["key"]: performer_id for candidate, performer_id in accepted},
+        "missing_sources": list(dict.fromkeys(missing_sources)),
     }
 
 
@@ -5015,16 +5039,53 @@ async def set_gallery_candidate_dismissed(request: SetGalleryCandidateDismissedR
     """Dismiss (or restore) one performer of a gallery, leaving the others pending."""
     db = get_rec_db()
     rec = _get_pending_gallery_face_match(db, request.recommendation_id)
-    candidate = next((c for c in rec.details["candidates"] if c["key"] == request.key), None)
-    if not candidate or candidate["status"] == "accepted":
-        raise HTTPException(status_code=404, detail="Performer not found or already accepted")
-    candidate["status"] = "dismissed" if request.dismissed else "pending"
+    return {"success": True, "status": dismiss_in_gallery(db, rec.target_id, request.key, request.dismissed)}
+
+
+def gallery_dismissals(db: RecommendationsDB, gallery_id: str, rec: Optional[Recommendation]) -> set[str]:
+    """The records dismissed for a gallery, in either view."""
+    dismissed = db.get_gallery_dismissals(gallery_id)
+    if rec:
+        dismissed |= {c["key"] for c in rec.details["candidates"] if c["status"] == "dismissed"}
+    return dismissed
+
+
+def dismiss_in_gallery(db: RecommendationsDB, gallery_id: str, key: str, dismissed: bool) -> Optional[str]:
+    """Dismiss (or restore) a performer for one gallery, with every record merged into it. Used by the recommendations
+    and the gallery page's window. Returns the status of the gallery's recommendation, None without one."""
+    from performer_links_router import gallery_candidates
+    rec = db.get_recommendation_for_target("gallery_face_match", "gallery", gallery_id)
+    done = gallery_dismissals(db, gallery_id, rec)
+    candidates = rec.details["candidates"] if rec and rec.status == "pending" else [
+        {**c, "status": "dismissed" if c["key"] in done else "pending"} for c in gallery_candidates(db, gallery_id)
+    ]
+    chosen = find_candidate(
+        combine_candidates(candidates, db.get_performer_links()), key, "pending" if dismissed else "dismissed")
+    if not chosen:
+        raise HTTPException(status_code=404, detail="Performer not found or already decided")
+    db.set_gallery_dismissed(gallery_id, chosen["member_keys"], dismissed)
+    if not rec or rec.status not in ("pending", "dismissed"):
+        return rec.status if rec else None
+
+    if rec.status == "dismissed":
+        if dismissed:
+            return "dismissed"
+        # Restoring one performer of a gallery that is dismissed as a whole
+        db.reopen_recommendation(rec.id, rec.details)
+        db.undismiss(rec.type, rec.target_type, rec.target_id)
+        left = db.get_gallery_dismissals(gallery_id)
+        for c in rec.details["candidates"]:
+            if c["status"] == "pending" and c["key"] in left:
+                c["status"] = "dismissed"
+    for c in rec.details["candidates"]:
+        if c["key"] in chosen["member_keys"] and c["status"] != "accepted":
+            c["status"] = "dismissed" if dismissed else "pending"
     status = _close_gallery_face_match_if_decided(db, rec)
     # Dismissing the last one dismisses the gallery as a whole; leaving that one
     # pending in the details means un-dismissing the gallery has something to show.
     if status != "dismissed":
         db.update_recommendation_details(rec.id, rec.details)
-    return {"success": True, "status": status}
+    return status
 
 
 _SCENE_BULK_ALLOWED_SIMPLE_FIELDS = {"code", "urls"}

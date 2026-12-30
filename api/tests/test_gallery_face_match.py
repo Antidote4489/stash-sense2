@@ -393,3 +393,139 @@ async def test_scan_pauses_while_memory_is_low(db, manual, monkeypatch):
             await asyncio.sleep(0.05)
     await _finish(gate)
     assert (await ident.get_gallery_scan_status("1")).result
+
+
+# ==================== Merged performers and shared dismissals ====================
+
+U1, U2 = "stashdb.org:uuid1", "stashdb.org:uuid2"
+
+
+def _link(db, *keys, local=None):
+    return db.save_performer_link_group(
+        [{**c, "status": None} for c in _recs(db)[0].details["candidates"] if c["key"] in keys], keys[0], local)
+
+
+@pytest.fixture
+async def merged(db, pending):
+    """The two performers of `pending`, merged. No source can be reached and none is in the library."""
+    rec_id, stash = pending
+    details = _recs(db)[0].details
+    details["candidates"][0]["local_performer_id"] = None
+    db.update_recommendation_details(rec_id, details)
+    _link(db, U1, U2)
+    stash._execute = AsyncMock(return_value={"findPerformer": None, "findPerformers": {"performers": []}})
+    with patch("performer_links_router.apply_group", AsyncMock(return_value=[])) as apply_group:
+        yield rec_id, stash, apply_group
+
+
+async def _view(rec_id):
+    return (await rr.get_recommendation(rec_id)).details["candidates"]
+
+
+async def test_accepting_a_merged_match_accepts_every_record(db, merged):
+    rec_id, stash, apply_group = merged
+    [candidate] = await _view(rec_id)
+    assert candidate["key"] == U1 and candidate["image_count"] >= 2
+    with patch.object(rr, "_create_performer_from_stashbox", AsyncMock(return_value={"id": "8"})):
+        result = await _accept(rec_id, 1, tag_images=True)
+    assert result["status"] == "resolved" and result["local_performer_ids"] == {U1: "8"}
+    stash.add_performers_to_gallery.assert_awaited_once_with("1", ["8"])
+    assert apply_group.await_args.args[2:] == (U1, "8")
+    # images of both records, without the one that is gone
+    assert set(stash.add_performers_to_images.await_args.args[0]) <= {"1", "2"}
+    stored = db.get_recommendation(rec_id).details["candidates"]
+    assert [(c["key"], c["status"], c["local_performer_id"]) for c in stored] == [
+        (U1, "accepted", "8"), (U2, "accepted", "8")]
+
+
+async def test_dismissing_a_merged_match_dismisses_every_record(db, merged):
+    rec_id, _, _ = merged
+    result = await rr.set_gallery_candidate_dismissed(rr.SetGalleryCandidateDismissedRequest(
+        recommendation_id=rec_id, key=U1, dismissed=True))
+    assert result["status"] == "dismissed" and db.get_gallery_dismissals("1") == {U1, U2}
+
+
+async def test_removing_a_connection_separates_undecided_matches(db, merged):
+    rec_id, _, _ = merged
+    assert len(await _view(rec_id)) == 1
+    db.delete_performer_link_group(db.get_performer_links()[0]["group_id"])
+    assert len(await _view(rec_id)) == 2
+
+
+async def test_deleted_library_performer_is_offered_for_creation_again(db, merged):
+    rec_id, _, _ = merged
+    db.set_performer_link_local(db.get_performer_links()[0]["group_id"], "99")
+    [candidate] = await _view(rec_id)
+    assert candidate["local_performer_id"] is None
+    assert {link["local_performer_id"] for link in db.get_performer_links()} == {None}
+
+
+async def test_library_performer_of_any_merged_record_is_found(db, merged):
+    rec_id, stash, _ = merged
+
+    async def execute(query, variables=None, **kw):
+        if "findPerformers" in query:
+            wanted = variables["performer_filter"]["stash_id_endpoint"]["stash_id"]
+            return {"findPerformers": {"performers": [{"id": "5"}] if wanted == "uuid2" else []}}
+        return {"findPerformer": {"id": "5", "name": "Jane", "tags": [], "stash_ids": []}}
+
+    stash._execute = execute
+    [candidate] = await _view(rec_id)
+    assert candidate["local_performer_id"] == "5"
+
+
+async def _store_result(db, *numbers):
+    db.save_gallery_result("1", _result(1, [_performer(n) for n in numbers]).model_dump())
+
+
+async def _window():
+    return {p.key: p.status for p in (await ident.get_gallery_scan_status("1")).result.performers}
+
+
+def _dismiss(key, dismissed=True):
+    return ident.dismiss_gallery_performer("1", ident.GalleryDismissRequest(key=key, dismissed=dismissed))
+
+
+async def test_dismissals_are_shared_between_both_views(db, pending):
+    rec_id, _ = pending
+    await _store_result(db, 1, 2)
+    assert await _window() == {U1: "pending", U2: "pending"}
+    await _dismiss(U1)
+    assert [c["status"] for c in await _view(rec_id)] == ["dismissed", "pending"]
+    assert await _window() == {U1: "dismissed", U2: "pending"}
+
+    await rr.set_gallery_candidate_dismissed(rr.SetGalleryCandidateDismissedRequest(
+        recommendation_id=rec_id, key=U1, dismissed=False))
+    assert await _window() == {U1: "pending", U2: "pending"}
+
+
+async def test_restoring_in_the_window_reopens_a_dismissed_gallery(db, pending):
+    rec_id, _ = pending
+    await _store_result(db, 1, 2)
+    await _dismiss(U1)
+    await _dismiss(U2)
+    assert db.get_recommendation(rec_id).status == "dismissed"
+    await _dismiss(U2, dismissed=False)
+    rec = db.get_recommendation(rec_id)
+    assert rec.status == "pending" and not db.is_dismissed("gallery_face_match", "gallery", "1")
+    assert [c["status"] for c in rec.details["candidates"]] == ["dismissed", "pending"]
+
+
+async def test_reopening_a_gallery_shows_its_last_performer_in_both_views(db, pending):
+    rec_id, _ = pending
+    await _store_result(db, 1, 2)
+    await _dismiss(U1)
+    await _dismiss(U2)
+    await rr.undismiss_recommendation(rec_id)
+    assert await _window() == {U1: "dismissed", U2: "pending"}
+
+
+async def test_dismissal_in_the_window_survives_a_rescan(db):
+    with patch.object(rr, "rec_db", db), patch.object(rr, "stash_client", MagicMock()):
+        await _store_result(db, 1, 2)
+        assert (await _dismiss(U1))["success"]
+        await _scan(db, [_gallery(1)], {"1": _result(1, [_performer(1), _performer(2)])})
+        assert [c["status"] for c in _recs(db)[0].details["candidates"]] == ["dismissed", "pending"]
+        with pytest.raises(HTTPException) as e:
+            await _dismiss("pornbox:unknown")
+        assert e.value.status_code == 404

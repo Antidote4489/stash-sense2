@@ -230,6 +230,39 @@ def _remember_added(db, group: list[dict], added: dict[str, dict]) -> None:
             })
 
 
+async def view_candidates(db, candidates: list[dict]) -> list[dict]:
+    """combine_candidates() for showing or accepting them: also checks which merged ones are in the library now."""
+    links = db.get_performer_links()
+    groups: dict[int, list[dict]] = {}
+    for link in links:
+        groups.setdefault(link["group_id"], []).append(link)
+    shown = {u for c in candidates for u in (c["key"], *(c.get("linked_universal_ids") or []))}
+    deleted = set()
+    for group_id, group in groups.items():
+        if not any(link["universal_id"] in shown for link in group):
+            continue
+        known = group[0]["local_performer_id"]
+        try:
+            stash = get_stash_client()
+            if known and await load_library_performer(stash, known):
+                continue
+            records = [{**link["record"], "local_performer_id": None} for link in group]
+            found = await _library_performers(stash, records)
+        except Exception as e:  # noqa: BLE001 -- Stash not answering says nothing about the performer
+            logger.warning("Could not look up a merged performer in Stash: %s", getattr(e, "detail", e))
+            continue
+        performer_id = next((str(p["id"]) for p in found.values()), None)
+        if known:
+            deleted.add(known)
+        if performer_id != known:
+            db.set_performer_link_local(group_id, performer_id)
+            for link in group:
+                link["local_performer_id"] = performer_id
+    if deleted:
+        candidates = [{**c, "local_performer_id": None} if c.get("local_performer_id") in deleted else c for c in candidates]
+    return combine_candidates(candidates, links)
+
+
 async def apply_group(stash, db, key: str, performer_id: str) -> list[str]:
     """Give a library performer the data of everything merged with `key`, and remember it as that person. Returns the
     sources that could not be reached. Does nothing for a record that isn't merged."""

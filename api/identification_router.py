@@ -46,7 +46,11 @@ from scene_matcher import (
 from stashbox_utils import _get_stashbox_client, _extract_endpoint
 from performer_disambiguation import get_disambiguation
 from sprite_parser import fetch_sprite_from_stash
+from analyzers.gallery_face_match import candidate_from_result
+from performer_links_router import view_candidates
 from recommendations_router import (
+    dismiss_in_gallery,
+    gallery_dismissals,
     get_rec_db,
     save_scene_fingerprint,
     save_image_fingerprints,
@@ -250,6 +254,12 @@ class GalleryPerformerResult(BaseModel):
     original_name: Optional[str] = None
     member_ids: list[str] = Field([], description="The performer_id of every record of this person that was found")
     linked_universal_ids: list[str] = Field([], description="Every id the database knows this person under")
+    # Only in GET /identify/gallery/{id}/status, where records the user merged are combined:
+    key: Optional[str] = None
+    status: Optional[str] = Field(None, description="'dismissed' or 'pending'")
+    member_keys: list[str] = []
+    merged: list[dict] = Field([], description="The other records of this person")
+    stashdb_ids: list[str] = []
 
 
 class GalleryIdentifyRequest(BaseModel):
@@ -760,10 +770,37 @@ async def get_gallery_scan_status(gallery_id: str):
             running=True, waiting_for="free memory" if memory_guard.is_paused() else scan.waiting_for,
             memory_status=memory_guard.waiting_reason(), manual=scan.manual, done=scan.done, total=scan.total, eta_seconds=eta,
         )
-    result, finished_at = get_rec_db().get_gallery_result(gallery_id)
+    db = get_rec_db()
+    result, finished_at = db.get_gallery_result(gallery_id)
+    if result and result["performers"]:
+        result["performers"] = await _performers_to_show(db, gallery_id, result["performers"])
     return GalleryScanStatus(
         running=False, error=scan.error if scan else None, result=result, finished_at=finished_at,
     )
+
+
+async def _performers_to_show(db, gallery_id: str, performers: list[dict]) -> list[dict]:
+    rec = db.get_recommendation_for_target("gallery_face_match", "gallery", gallery_id)
+    dismissed = gallery_dismissals(db, gallery_id, rec)
+    candidates = []
+    for p in performers:
+        c = candidate_from_result(p)
+        candidates.append({**p, **c, "status": "dismissed" if c["key"] in dismissed else "pending"})
+    combined = await view_candidates(db, candidates)
+    return [
+        {**c, "performer_id": c["stashdb_id"], "linked_universal_ids": c["linked_universal_ids"] or []} for c in combined
+    ]
+
+
+class GalleryDismissRequest(BaseModel):
+    key: str
+    dismissed: bool = True
+
+
+@router.post("/identify/gallery/{gallery_id}/dismiss")
+async def dismiss_gallery_performer(gallery_id: str, request: GalleryDismissRequest):
+    """Dismiss (or restore) a performer for this gallery, also in Gallery Face Recommendations."""
+    return {"success": True, "status": dismiss_in_gallery(get_rec_db(), gallery_id, request.key, request.dismissed)}
 
 
 @router.post("/identify/gallery/{gallery_id}/start", response_model=GalleryScanStatus)

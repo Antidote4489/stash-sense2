@@ -7,6 +7,8 @@ adding or removing a link never has to rewrite a result.
 A record (or candidate) is the dict analyzers/gallery_face_match.py's _candidate() builds; `key` is its universal id.
 """
 
+from typing import Optional
+
 RECORD_FIELDS = (
     "key", "universal_id", "stashdb_id", "name", "original_name", "disambiguation", "endpoint", "country",
     "image_url", "source", "catalogue_url", "profile_url", "linked_universal_ids",
@@ -17,6 +19,13 @@ def stashdb_uids(records: list[dict]) -> set[str]:
     """Every StashDB id these records stand for. More than one means they are different people on StashDB."""
     uids = {uid for r in records for uid in (r.get("key"), r.get("universal_id"), *(r.get("linked_universal_ids") or []))}
     return {uid for uid in uids if uid and uid.startswith("stashdb.org:")}
+
+
+def find_candidate(combined: list[dict], key: str, status: Optional[str]) -> Optional[dict]:
+    """By its key, or by that of a record in it, for a page that was opened before the merge."""
+    options = [c for c in combined if c.get("status") == status]
+    return next((c for c in options if c["key"] == key), None) or next(
+        (c for c in options if key in c["member_keys"]), None)
 
 
 def default_main(records: list[dict]) -> str:
@@ -65,5 +74,6 @@ def combine_candidates(candidates: list[dict], links: list[dict]) -> list[dict]:
                 distances = [c[field] for c in members if c.get(field) is not None]
                 if distances:
                     combined[field] = min(distances)
+        combined["stashdb_ids"] = sorted(stashdb_uids([*members, *(link["record"] for link in group or [])]))
         result.append(combined)
     return result

@@ -182,9 +182,9 @@ class GalleryFaceMatchAnalyzer(BaseAnalyzer):
         """Store a gallery's result, replacing an earlier one. Returns 1 if it is a new recommendation."""
         existing = self.rec_db.get_recommendation_for_target(self.type, "gallery", gallery_id)
         pending = existing is not None and existing.status == "pending"
-        dismissed = {
-            c["key"] for c in existing.details["candidates"] if c["status"] == "dismissed"
-        } if pending else set()
+        dismissed = self.rec_db.get_gallery_dismissals(gallery_id)
+        if pending:
+            dismissed |= {c["key"] for c in existing.details["candidates"] if c["status"] == "dismissed"}
         candidates = [
             candidate_from_result(p.model_dump(), "dismissed" if p.universal_id in dismissed else "pending") for p in result.performers
         ]
