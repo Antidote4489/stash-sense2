@@ -7,6 +7,8 @@ import base64
 import json
 import os
 import sys
+from urllib.parse import quote
+
 import requests
 
 
@@ -67,6 +69,26 @@ def main():
     elif mode in ("identify_gallery_start", "identify_gallery_stop"):
         action = mode.rsplit("_", 1)[1]
         result = sidecar_post(sidecar_url, f"/identify/gallery/{args.get('gallery_id')}/{action}")
+    elif mode == "identify_gallery_dismiss":
+        result = sidecar_post(
+            sidecar_url, f"/identify/gallery/{path_part(args.get('gallery_id'))}/dismiss",
+            {"key": args.get("key"), "dismissed": bool(args.get("dismissed", True))},
+        )
+    elif mode == "gallery_faces":
+        ids = "&".join(f"performer_id={path_part(i)}" for i in args.get("performer_ids", []))
+        result = sidecar_get(sidecar_url, f"/identify/gallery/{path_part(args.get('gallery_id'))}/faces?{ids}", timeout=60)
+    elif mode == "gallery_face_crop":
+        result = sidecar_image(
+            sidecar_url, f"/gallery-face-crop/{path_part(args.get('image_id'))}/{path_part(args.get('performer_id'))}",
+            timeout=60)
+    elif mode == "performer_links_list":
+        result = sidecar_get(sidecar_url, "/performer-links")
+    elif mode in ("performer_links_compare", "performer_links_merge", "performer_links_apply", "performer_links_remove"):
+        fields = ("gallery_id", "keys", "main_key", "confirm_library_merge", "performer_id", "key", "group_id")
+        result = sidecar_post(
+            sidecar_url, f"/performer-links/{mode.rsplit('_', 1)[1]}", {f: args[f] for f in fields if f in args},
+            timeout=300,  # moving a performer's content can take a while
+        )
     elif mode == "identify_frame":
         result = identify_frame(
             sidecar_url, args.get("image_base64", ""),
@@ -459,8 +481,18 @@ def local_performer_crop(sidecar_url, performer_id):
     confirmed live 2026-10-01 when an earlier version of this feature set
     the crop <img> src straight to the sidecar's own address and broke
     for exactly that setup."""
+    return sidecar_image(sidecar_url, f"/local-performer-crop/{performer_id}", timeout=15)
+
+
+def path_part(value):
+    """A value as one part of a URL path or query."""
+    return quote(str(value), safe="")
+
+
+def sidecar_image(sidecar_url, endpoint, timeout):
+    """GET an image from the sidecar as a data URI."""
     try:
-        response = requests.get(f"{sidecar_url}/local-performer-crop/{performer_id}", timeout=15)
+        response = requests.get(f"{sidecar_url}{endpoint}", timeout=timeout)
         if not response.ok:
             return {"error": f"HTTP {response.status_code}"}
         content_type = response.headers.get("content-type", "image/jpeg")

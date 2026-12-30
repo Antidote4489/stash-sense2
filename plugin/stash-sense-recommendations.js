@@ -6802,17 +6802,23 @@
 
     const candidateHtml = (c, i) => {
       const undecided = c.status === 'pending';
-      const linksHtml = sceneFaceMatchLinksHtml(c);
+      // A library performer found through another source than StashDB: link both, instead of
+      // taking that source's id for a StashDB one
+      const viaSource = c.local_performer_id && c.endpoint !== 'local' && c.endpoint !== 'stashdb.org';
+      const linksHtml = viaSource
+        ? `${sceneFaceMatchLinksHtml({ ...c, local_performer_id: null })} <a href="/performers/${encodeURIComponent(c.local_performer_id)}" target="_blank" rel="noopener" class="ss-link ss-link-local">View local performer</a>`
+        : sceneFaceMatchLinksHtml(c);
       let buttons = '';
       if (isPending && undecided) {
         buttons = `
           <button type="button" class="ss-btn ss-btn-tiny ss-btn-primary ss-gfm-accept-btn" data-idx="${i}">${c.local_performer_id ? 'Add' : 'Create + add'}</button>
-          <button type="button" class="ss-btn ss-btn-tiny ss-btn-secondary ss-gfm-dismiss-btn" data-idx="${i}">Dismiss</button>`;
+          <button type="button" class="ss-btn ss-btn-tiny ss-btn-secondary ss-gfm-dismiss-btn" data-idx="${i}">Dismiss</button>
+          ${pending.length > 1 ? SS.PerformerMerge.buttonHtml(c) : ''}`;
       } else if (isPending && c.status === 'dismissed') {
         buttons = `<button type="button" class="ss-btn ss-btn-tiny ss-btn-secondary ss-gfm-dismiss-btn" data-idx="${i}">Undismiss</button>`;
       }
       return `
-        <div class="ss-sfm-person-column">
+        <div class="ss-sfm-person-column"${isPending && undecided ? ` data-merge-key="${escapeHtml(c.key)}"` : ''}>
           <div class="ss-sfm-candidate${undecided ? '' : ' ss-sfm-candidate-inactive'}">
             <div class="ss-sfm-candidate-thumb">
               ${c.image_url
@@ -6827,7 +6833,9 @@
               ${undecided ? '' : ` &middot; <span class="ss-sfm-candidate-status">${escapeHtml(c.status)}</span>`}
             </div>
             ${linksHtml ? `<div class="ss-sfm-candidate-links">${linksHtml}</div>` : ''}
-            ${buttons}
+            ${SS.PerformerMerge.mergedHtml(c)}
+            ${SS.PerformerMerge.facesHtml(c.member_ids || [c.stashdb_id])}
+            <div class="ss-match-buttons">${buttons}</div>
           </div>
         </div>
       `;
@@ -6857,6 +6865,8 @@
           <button class="ss-btn ss-btn-secondary" id="ss-gfm-undismiss-gallery-btn">Undismiss Gallery</button>
         </div>` : ''}
     `;
+
+    SS.PerformerMerge.loadFaces(container, galleryId);
 
     const wantsTags = () => !!container.querySelector('#ss-gfm-tag-images')?.checked;
 
@@ -6901,6 +6911,7 @@
         result = await RecommendationsAPI.acceptGalleryFaceMatches(rec.id, keys, tags, resolutionMap);
       }
       if (result.success === false) throw new Error(result.detail || 'The performers could not be added.');
+      SS.PerformerMerge.reportMissing(result.missing_sources);
       showToast(`Added ${chosen.map(c => c.name).join(', ')}`, 'success');
       chosen.forEach(c => {
         c.status = 'accepted';
@@ -6920,6 +6931,25 @@
         const result = await RecommendationsAPI.setGalleryCandidateDismissed(rec.id, c.key, dismissing);
         c.status = dismissing ? 'dismissed' : 'pending';
         return afterChange(btn, result.status, 'Dismissed!');
+      }));
+    });
+
+    container.querySelectorAll('.ss-merge-start-btn').forEach(btn => {
+      btn.addEventListener('click', () => SS.PerformerMerge.start({
+        root: container, galleryId, candidates: pending, key: btn.dataset.key,
+        onMerged: async () => {
+          const keepTags = wantsTags();
+          try {
+            const fresh = await RecommendationsAPI.getOne(rec.id);
+            if (currentState.view !== 'detail' || currentState.selectedRec?.id !== rec.id) return;
+            currentState.selectedRec = fresh;
+            const cached = currentState.listCache?.recommendations.find(r => r.id === rec.id);
+            if (cached) cached.details = fresh.details;
+            renderGalleryFaceMatchDetail(container, fresh, keepTags);
+          } catch (e) {
+            showToast(`Merged, but the page could not be updated: ${e.message}`, 'error', 6000);
+          }
+        },
       }));
     });
 
@@ -7634,9 +7664,7 @@
   }
 
   function escapeHtml(str) {
-    const div = document.createElement('div');
-    div.appendChild(document.createTextNode(String(str)));
-    return div.innerHTML;
+    return SS.escapeHtml(str);
   }
 
   /**
@@ -7898,6 +7926,8 @@
       // Ignore errors — this is a best-effort refresh
     }
   }
+
+  SS.showToast = showToast;
 
   // Export for testing/debugging
   window.StashSenseRecommendations = {

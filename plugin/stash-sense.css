@@ -4984,3 +4984,252 @@ a.ss-detail-entity-link:hover {
   display: flex;
   flex-direction: column;
 }
+
+/* ==================== Face pictures, merging performers ==================== */
+
+.ss-face-strip {
+  display: flex;
+  gap: 4px;
+  width: 100%;
+  margin: 6px 0;
+}
+
+.ss-face-strip[hidden] {
+  display: none;
+}
+
+.ss-sfm-candidate .ss-face-strip {
+  justify-content: center;
+}
+
+.ss-face-slot {
+  flex: 0 1 72px;
+  min-width: 0;
+  aspect-ratio: 1;
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--bs-secondary-bg, #333);
+}
+
+.ss-face-slot img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+a.ss-face-slot:hover,
+a.ss-face-slot:focus-visible {
+  outline: 2px solid var(--bs-primary, #0d6efd);
+}
+
+.ss-match-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: inherit;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.ss-sfm-candidate .ss-match-buttons {
+  justify-content: center;
+}
+
+.ss-merged-with,
+.ss-merge-hint {
+  font-size: 12px;
+  color: var(--bs-secondary-color, #999);
+}
+
+.ss-person-dismissed .ss-match {
+  opacity: 0.5;
+}
+
+/* Choosing who is the same person */
+.ss-merge-choosing .ss-match-buttons,
+.ss-merge-choosing .ss-gallery-performer-actions,
+.ss-merge-choosing .ss-gallery-actions-bar,
+.ss-merge-choosing .ss-sfm-detail-actions {
+  display: none;
+}
+
+.ss-merge-choice {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin: 8px 0 0;
+  padding: 8px;
+  border: 1px solid var(--bs-border-color, #444);
+  border-radius: 4px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.ss-merge-choice:has(input:checked) {
+  border-color: var(--bs-primary, #0d6efd);
+}
+
+.ss-merge-choice-blocked {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.ss-merge-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 16px;
+  padding: 10px 12px;
+  background: #2a2a2a;
+  color: #fff;
+  border: 1px solid var(--bs-border-color, #444);
+  border-radius: 6px;
+}
+
+.ss-merge-bar-actions,
+.ss-merge-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.ss-merge-actions {
+  justify-content: flex-end;
+  margin-top: 12px;
+}
+
+.ss-merge-dialog {
+  width: min(900px, 94vw);
+  max-height: 90vh;
+  overflow-y: auto;
+  padding: 20px;
+  background: #2a2a2a;
+  color: #fff;
+  border: 1px solid #444;
+  border-radius: 10px;
+}
+
+.ss-merge-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.7);
+}
+
+.ss-merge-dialog h3 {
+  margin: 0 0 8px;
+  font-size: 18px;
+}
+
+.ss-merge-table-wrap {
+  overflow-x: auto;
+  margin: 12px 0;
+}
+
+.ss-merge-table {
+  width: 100%;
+  font-size: 13px;
+  border-collapse: collapse;
+}
+
+.ss-merge-table th,
+.ss-merge-table td {
+  min-width: 120px;
+  padding: 6px 8px;
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+  border-top: 1px solid #3d3d3d;
+}
+
+.ss-merge-table thead th,
+.ss-merge-table thead td {
+  border-top: none;
+}
+
+.ss-merge-table th[scope="row"],
+.ss-merge-table thead td {
+  min-width: 70px;
+  width: 110px;
+  font-weight: 400;
+  color: #aaa;
+}
+
+.ss-merge-table thead label {
+  display: block;
+  margin: 0;
+  cursor: pointer;
+}
+
+.ss-merge-table thead small {
+  display: block;
+  font-weight: 400;
+}
+
+.ss-merge-photo {
+  display: block;
+  width: 72px;
+  height: 96px;
+  margin-bottom: 6px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: #1a1a1a;
+}
+
+.ss-merge-photo img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top;
+}
+
+.ss-merge-only-differences .ss-merge-same {
+  display: none;
+}
+
+.ss-merge-none {
+  color: #777;
+}
+
+.ss-merge-error {
+  color: #ff8a80;
+}
+
+.ss-merge-message:empty {
+  display: none;
+}
+
+.ss-merged-list {
+  list-style: none;
+  margin: 16px 0 0;
+  padding: 0;
+}
+
+.ss-merged-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px;
+  padding: 12px 0;
+  border-top: 1px solid var(--bs-border-color, #333);
+}
+
+.ss-merged-group .ss-merge-photo {
+  width: 54px;
+  height: 72px;
+  margin: 0;
+}
+
+.ss-merged-info {
+  display: flex;
+  flex: 1 1 240px;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ss-merged-remove {
+  max-width: 340px;
+  font-size: 13px;
+}

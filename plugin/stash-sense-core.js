@@ -669,7 +669,8 @@
   function escapeHtml(str) {
     const div = document.createElement('div');
     div.appendChild(document.createTextNode(String(str)));
-    return div.innerHTML;
+    // Also used inside attributes, where a quote in a name would end the value
+    return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
   // The universal_id a third-party tool should use to cross-reference a
@@ -898,7 +899,7 @@
   const ROUTE_PARAM_KEYS = ['tab', 'type', 'status', 'page', 'rec'];
   const DEFAULT_TAB = 'recommendations';
   const DEFAULT_STATUS = 'pending';
-  const VALID_TABS = ['recommendations', 'operations', 'settings'];
+  const VALID_TABS = ['recommendations', 'operations', 'merged', 'settings'];
   const VALID_STATUSES = ['pending', 'resolved', 'dismissed'];
 
   // Parse a query string into a normalized route. Parameters that belong to
