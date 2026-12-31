@@ -1255,6 +1255,51 @@ class StashClientUnified:
         })
         return data["findGalleries"]["galleries"], data["findGalleries"]["count"]
 
+    async def get_galleries_page(self, page: int, per_page: int) -> tuple[list[dict], int]:
+        """One page of all galleries, without their images. Returns (galleries, total_count)."""
+        query = """
+        query AllGalleries($filter: FindFilterType) {
+          findGalleries(filter: $filter) {
+            count
+            galleries {
+              id
+              title
+              files { path }
+              folder { path }
+              performers { name }
+              cover { paths { thumbnail } }
+            }
+          }
+        }
+        """
+        data = await self._execute(query, {"filter": {"per_page": per_page, "page": page, "sort": "id", "direction": "ASC"}})
+        return data["findGalleries"]["galleries"], data["findGalleries"]["count"]
+
+    async def get_images_with_galleries(self, page: int, per_page: int) -> tuple[list[dict], int]:
+        """One page of all images: their galleries, files and fingerprints. Returns (images, total_count)."""
+        query = """
+        query ImagesWithGalleries($filter: FindFilterType) {
+          findImages(filter: $filter) {
+            count
+            images {
+              id
+              galleries { id }
+              visual_files {
+                ... on ImageFile { path size width height fingerprints { type value } }
+                ... on VideoFile { path size width height }
+              }
+            }
+          }
+        }
+        """
+        data = await self._execute(query, {"filter": {"per_page": per_page, "page": page, "sort": "id", "direction": "ASC"}})
+        return data["findImages"]["images"], data["findImages"]["count"]
+
+    async def get_gallery_location(self, gallery_id: str) -> Optional[dict]:
+        """Only the files and folder of a gallery. None if it doesn't exist."""
+        query = "query GalleryLocation($id: ID!) { findGallery(id: $id) { id files { path } folder { path } } }"
+        return (await self._execute(query, {"id": gallery_id})).get("findGallery")
+
     async def get_scene_stream_url(self, scene_id: str) -> Optional[str]:
         """Get the stream URL for a scene."""
         query = """

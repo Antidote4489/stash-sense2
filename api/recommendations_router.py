@@ -24,6 +24,7 @@ from stash_client_unified import StashClientUnified
 from analyzers import DuplicatePerformerAnalyzer, DuplicateSceneFilesAnalyzer, DuplicateScenesAnalyzer, UpstreamPerformerAnalyzer, UpstreamTagAnalyzer, UpstreamStudioAnalyzer, UpstreamSceneAnalyzer
 from analyzers.scene_fingerprint_match import SceneFingerprintMatchAnalyzer
 from analyzers.scene_face_match import SceneFaceMatchAnalyzer
+from analyzers.duplicate_galleries import DuplicateGalleriesAnalyzer, gallery_paths
 from analyzers.gallery_face_match import GalleryFaceMatchAnalyzer
 
 router = APIRouter(prefix="/recommendations", tags=["recommendations"])
@@ -268,6 +269,28 @@ def mark_sprite_cache_checked(scene_id: int) -> None:
     rec_db.mark_sprite_cache_checked(scene_id)
 
 
+CLEAR_FACE = 0.65
+
+
+def face_quality(face) -> float:
+    """0 to 1, how well a detected face can be recognized by looking at it. What the detector is unsure about is often
+    no face at all. Below CLEAR_FACE it is still used for matching, but not shown as a picture."""
+    quality = face.confidence * min(1.0, min(face.bbox["w"], face.bbox["h"]) / 60)
+    return quality * 0.7 if abs(face.yaw or 0) > 60 else quality
+
+
+def face_position(bbox: dict, img_w: int, img_h: int) -> Optional[tuple[float, float, float, float]]:
+    """(x, y, w, h) of a detected face as fractions of the image. None if a tilted one can't be mapped back."""
+    if bbox.get("rotation_applied"):
+        # found on a rotated copy; the image itself is what gets shown later
+        from scene_matcher import _derotate_bbox
+        box = _derotate_bbox(bbox, img_w, img_h)
+        if not box:
+            return None
+        bbox = {"x": box["x"], "y": box["y"], "w": box["width"], "h": box["height"]}
+    return bbox["x"] / img_w, bbox["y"] / img_h, bbox["w"] / img_w, bbox["h"] / img_h
+
+
 def save_image_fingerprints(
     gallery_id: Optional[str], images: list[tuple[str, tuple[int, int], list]], db_version: Optional[str] = None,
 ) -> None:
@@ -282,16 +305,10 @@ def save_image_fingerprints(
             for result in results:
                 if result.matches:
                     best = result.matches[0]
-                    bbox = result.face.bbox  # dict with x, y, w, h in pixels
-                    if bbox.get("rotation_applied"):
-                        # found on a rotated copy; the image itself is what gets shown later
-                        from scene_matcher import _derotate_bbox
-                        if box := _derotate_bbox(bbox, img_w, img_h):
-                            bbox = {"x": box["x"], "y": box["y"], "w": box["width"], "h": box["height"]}
+                    position = face_position(result.face.bbox, img_w, img_h)
                     faces.append((
                         best.stashdb_id, max(0.0, min(1.0, 1.0 - best.combined_score)), best.combined_score,
-                        bbox["x"] / img_w if img_w else 0, bbox["y"] / img_h if img_h else 0,
-                        bbox["w"] / img_w if img_w else 0, bbox["h"] / img_h if img_h else 0,
+                        *(position or (0, 0, 0, 0)), face_quality(result.face) if position else 0.0,
                     ))
             rows.append((image_id, len(results), faces))
         rec_db.save_image_fingerprints(gallery_id, db_version, rows)
@@ -1391,6 +1408,19 @@ async def get_recommendation_counts():
     return RecommendationCountsResponse(counts=counts, total_pending=total_pending)
 
 
+async def _prune_resolved_duplicate_gallery(rec: Recommendation, stash, db: RecommendationsDB) -> None:
+    """Delete a pending duplicate_galleries recommendation once one of its copies is gone, and answer with a 404."""
+    paths: dict[str, list[str]] = {}
+    for copy in rec.details["copies"]:
+        gallery_id = copy["gallery_id"]
+        if gallery_id not in paths:
+            paths[gallery_id] = gallery_paths(await stash.get_gallery_location(gallery_id) or {})
+        if copy["path"] not in paths[gallery_id]:
+            db.delete_recommendation(rec.id)
+            raise HTTPException(
+                status_code=404, detail=f"Recommendation removed because this copy no longer exists: {copy['path']}")
+
+
 @router.get("/{rec_id}", response_model=RecommendationResponse, dependencies=[Depends(user_is_waiting)])
 async def get_recommendation(rec_id: int):
     """Get a single recommendation."""
@@ -1453,6 +1483,9 @@ async def get_recommendation(rec_id: int):
                     f"scene (already resolved outside this tool): {missing_list}"
                 ),
             )
+
+    if rec.type == "duplicate_galleries" and rec.status == "pending":
+        await _prune_resolved_duplicate_gallery(rec, stash, db)
 
     if rec.type == "duplicate_scenes":
         rec = _build_duplicate_scene_group_for_recommendation(db, rec)
@@ -1548,6 +1581,7 @@ ANALYZERS = {
     "duplicate_performer": DuplicatePerformerAnalyzer,
     "duplicate_scene_files": DuplicateSceneFilesAnalyzer,
     "duplicate_scenes": DuplicateScenesAnalyzer,
+    "duplicate_galleries": DuplicateGalleriesAnalyzer,
     "upstream_performer_changes": UpstreamPerformerAnalyzer,
     "upstream_tag_changes": UpstreamTagAnalyzer,
     "upstream_studio_changes": UpstreamStudioAnalyzer,

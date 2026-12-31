@@ -18,7 +18,7 @@ from typing import Optional, Iterator, Any
 from performer_links import RECORD_FIELDS
 
 
-SCHEMA_VERSION = 28
+SCHEMA_VERSION = 29
 
 # The recommendation type whose target_id is a scene PAIR "<a>:<b>" (a < b) -- see the
 # "Duplicate-scene dismissals" section of RecommendationsDB.
@@ -436,6 +436,7 @@ class RecommendationsDB:
                 confidence REAL,
                 distance REAL,
                 bbox_x REAL, bbox_y REAL, bbox_w REAL, bbox_h REAL,
+                quality REAL,  -- see face_quality(); NULL: saved before v29, the position may be wrong
                 created_at TEXT DEFAULT (datetime('now')),
                 UNIQUE(stash_image_id, performer_id)
             );
@@ -1045,6 +1046,12 @@ class RecommendationsDB:
                     """
                 )
             conn.execute("UPDATE schema_version SET version = 28")
+
+        if from_version < 29:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(image_fingerprint_faces)")}
+            if columns and "quality" not in columns:
+                conn.execute("ALTER TABLE image_fingerprint_faces ADD COLUMN quality REAL")
+            conn.execute("UPDATE schema_version SET version = 29")
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -3119,7 +3126,7 @@ class RecommendationsDB:
         self, gallery_id: Optional[str], db_version: Optional[str], images: list[tuple[str, int, list[tuple]]],
     ) -> None:
         """Store the results of many images in one transaction, replacing earlier ones.
-        images: (image id, faces detected, [(performer_id, confidence, distance, x, y, w, h), ...])"""
+        images: (image id, faces detected, [(performer_id, confidence, distance, x, y, w, h, quality), ...])"""
         with self._connection() as conn:
             conn.executemany(
                 """
@@ -3136,14 +3143,25 @@ class RecommendationsDB:
             conn.executemany(
                 "DELETE FROM image_fingerprint_faces WHERE stash_image_id = ?", [(image_id,) for image_id, _, _ in images],
             )
-            # REPLACE: the same performer can be found twice in an image, the last one counts
+            # REPLACE: the same performer can be found twice in an image, the last one (the best match) counts
             conn.executemany(
                 """
                 INSERT OR REPLACE INTO image_fingerprint_faces (
-                    stash_image_id, performer_id, confidence, distance, bbox_x, bbox_y, bbox_w, bbox_h
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    stash_image_id, performer_id, confidence, distance, bbox_x, bbox_y, bbox_w, bbox_h, quality
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                [(image_id, *face) for image_id, _, faces in images for face in faces],
+                [(image_id, *face) for image_id, _, faces in images for face in sorted(faces, key=lambda f: -f[2])],
+            )
+
+    def update_performer_face(
+        self, image_id: str, performer_id: str, box: tuple[float, float, float, float], quality: float,
+    ) -> None:
+        """Correct where a performer's face is in an image, as fractions of its size, and how clear it is."""
+        with self._connection() as conn:
+            conn.execute(
+                "UPDATE image_fingerprint_faces SET bbox_x = ?, bbox_y = ?, bbox_w = ?, bbox_h = ?, quality = ? "
+                "WHERE stash_image_id = ? AND performer_id = ?",
+                (*box, quality, image_id, performer_id),
             )
 
     def get_performer_faces(self, image_ids: list[str], performer_ids: list[str]) -> list[dict]:
@@ -3155,7 +3173,7 @@ class RecommendationsDB:
                 part = image_ids[i:i + 500]
                 rows += conn.execute(
                     f"""
-                    SELECT stash_image_id AS image_id, performer_id, distance, bbox_x, bbox_y, bbox_w, bbox_h
+                    SELECT stash_image_id AS image_id, performer_id, distance, bbox_x, bbox_y, bbox_w, bbox_h, quality
                     FROM image_fingerprint_faces
                     WHERE performer_id IN ({marks}) AND stash_image_id IN ({",".join("?" * len(part))})
                     """,

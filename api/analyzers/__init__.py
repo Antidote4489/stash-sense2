@@ -7,6 +7,7 @@ and creates recommendations for resolution.
 
 from .base import BaseAnalyzer, AnalysisResult
 from .base_upstream import BaseUpstreamAnalyzer
+from .duplicate_galleries import DuplicateGalleriesAnalyzer
 from .duplicate_performer import DuplicatePerformerAnalyzer
 from .duplicate_scene_files import DuplicateSceneFilesAnalyzer
 from .duplicate_scenes import DuplicateScenesAnalyzer
@@ -19,6 +20,7 @@ __all__ = [
     "BaseAnalyzer",
     "BaseUpstreamAnalyzer",
     "AnalysisResult",
+    "DuplicateGalleriesAnalyzer",
     "DuplicatePerformerAnalyzer",
     "DuplicateSceneFilesAnalyzer",
     "DuplicateScenesAnalyzer",

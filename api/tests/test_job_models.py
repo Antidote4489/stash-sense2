@@ -345,6 +345,7 @@ class TestJobRegistry:
             "duplicate_performer",
             "duplicate_scene_files",
             "duplicate_scenes",
+            "duplicate_galleries",
             "upstream_performer_changes",
             "upstream_scene_changes",
             "upstream_tag_changes",

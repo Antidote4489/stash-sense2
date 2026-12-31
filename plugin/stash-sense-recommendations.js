@@ -522,7 +522,7 @@
   // Back/Forward (applyRoute()).
 
   const REC_TYPES = [
-    'duplicate_performer', 'duplicate_scenes', 'duplicate_scene_files',
+    'duplicate_performer', 'duplicate_scenes', 'duplicate_scene_files', 'duplicate_galleries',
     'upstream_performer_changes', 'upstream_tag_changes', 'upstream_studio_changes',
     'upstream_scene_changes', 'scene_fingerprint_match', 'scene_face_match', 'gallery_face_match',
   ];
@@ -875,6 +875,11 @@
           title: 'Duplicate Scene Files',
           icon: `<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6zm16-4H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-8 12.5v-9l6 4.5-6 4.5z"/></svg>`,
           description: 'Scenes with multiple files attached',
+        },
+        duplicate_galleries: {
+          title: 'Duplicate Galleries',
+          icon: `<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M22 16V4c0-1.1-.9-2-2-2H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2zm-11-4l2.03 2.71L16 11l4 5H8l3-4zM2 6v14c0 1.1.9 2 2 2h14v-2H4V6H2z"/></svg>`,
+          description: 'Galleries with the same images',
         },
         upstream_performer_changes: {
           title: 'Upstream Performer Changes',
@@ -1811,6 +1816,7 @@
       duplicate_performer: 'Duplicate Performers',
       duplicate_scenes: 'Duplicate Scenes',
       duplicate_scene_files: 'Duplicate Scene Files',
+      duplicate_galleries: 'Duplicate Galleries',
       upstream_performer_changes: 'Upstream Performer Changes',
       upstream_tag_changes: 'Upstream Tag Changes',
       upstream_studio_changes: 'Upstream Studio Changes',
@@ -2410,6 +2416,18 @@
       });
     }
 
+    if (rec.type === 'duplicate_galleries') {
+      return SS.createElement('div', {
+        className: 'ss-rec-card ss-rec-scene-files',
+        innerHTML: `
+          <div class="ss-rec-scene-info">
+            ${(details.copies || []).map(c => `<h4>${escapeHtmlBreakable(c.title)}</h4>`).join('')}
+            <div class="ss-rec-scene-meta"><span>${escapeHtml(duplicateGalleryText(details))}</span></div>
+          </div>
+        `,
+      });
+    }
+
     if (rec.type === 'duplicate_scenes') {
       const d = details;
       const conf = getDuplicateSceneConfidencePercent(rec);
@@ -2713,7 +2731,7 @@
         const stale = /recommendation not found|recommendation removed because/i.test(msg);
         showToast(
           stale
-            ? 'Recommendation removed because source/target scene or file no longer exists.'
+            ? 'Recommendation removed because source/target scene, gallery or file no longer exists.'
             : `Failed to open recommendation: ${msg}`,
           stale ? 'warning' : 'error',
         );
@@ -2749,6 +2767,8 @@
       renderDuplicatePerformerDetail(content, rec);
     } else if (rec.type === 'duplicate_scene_files') {
       renderDuplicateSceneFilesDetail(content, rec);
+    } else if (rec.type === 'duplicate_galleries') {
+      renderDuplicateGalleriesDetail(content, rec);
     } else if (rec.type === 'duplicate_scenes') {
       await renderDuplicateScenesDetail(content, rec);
     } else if (rec.type === 'upstream_performer_changes') {
@@ -2888,6 +2908,59 @@
         renderCurrentView(document.getElementById('ss-recommendations'));
       } catch (e) {
         btn.textContent = `Failed: ${e.message}`;
+        btn.disabled = false;
+      }
+    });
+  }
+
+  function duplicateGalleryText(d) {
+    if (d.same_file) return 'Identical files, which are one gallery in Stash';
+    const [a, b] = d.copies;
+    if (d.shared === d.smaller && a.image_count === b.image_count) return `All ${d.shared} images are the same`;
+    return `${d.shared} of the ${d.smaller} images of the smaller gallery are also in the other one`;
+  }
+
+  // Nothing is deleted from here: Stash's own dialog asks what to do with the files.
+  function renderDuplicateGalleriesDetail(container, rec) {
+    const d = rec.details;
+    container.innerHTML = `
+      <h2>Duplicate Galleries</h2>
+      <p class="ss-detail-subtitle">${escapeHtml(duplicateGalleryText(d))}</p>
+      <div class="ss-performer-grid">
+        ${d.copies.map(c => `
+          <div class="ss-performer-option">
+            <div class="ss-performer-image">
+              <img src="${escapeHtml(relativeUrl(c.cover) || SS.fallbackIconUri('scene'))}" alt="" loading="lazy" onerror="window.StashSense.imgFallback(this,'scene')" />
+            </div>
+            <div class="ss-performer-details">
+              <h3><a href="/galleries/${encodeURIComponent(c.gallery_id)}" target="_blank" rel="noopener">${escapeHtmlBreakable(c.title)}</a></h3>
+              <ul class="ss-performer-stats">
+                <li><strong>${Number(c.image_count)}</strong> images</li>
+                <li><strong>${Number(c.megapixels)}</strong> MP on average</li>
+                <li><strong>${escapeHtml(c.size_formatted)}</strong></li>
+              </ul>
+              ${c.performers.length ? `<p>${escapeHtml(c.performers.join(', '))}</p>` : ''}
+              <div class="ss-file-path">${escapeHtmlBreakable(c.path)}</div>
+            </div>
+          </div>
+        `).join('')}
+      </div>
+      ${rec.status === 'pending' ? `
+        <p class="ss-detail-subtitle">${d.same_file
+          ? 'To remove a copy, delete its file under File Info on the gallery page.'
+          : 'To remove one, open it and delete it in Stash. This entry then disappears when you open it or on the next run.'}</p>
+        <div class="ss-detail-actions">
+          <button class="ss-btn ss-btn-secondary" id="ss-dismiss-btn">Keep Both</button>
+        </div>` : ''}
+    `;
+    container.querySelector('#ss-dismiss-btn')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        await RecommendationsAPI.dismiss(rec.id, 'User dismissed');
+        showSuccessAndReturn(btn, 'Dismissed!', rec.id);
+      } catch (err) {
+        btn.textContent = `Failed: ${err.message}`;
         btn.disabled = false;
       }
     });

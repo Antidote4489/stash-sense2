@@ -55,6 +55,9 @@ from recommendations_router import (
     get_rec_db,
     get_stash_client,
     save_scene_fingerprint,
+    CLEAR_FACE,
+    face_position,
+    face_quality,
     save_image_fingerprints,
     get_scene_signal_cache,
     is_scene_cache_compatible,
@@ -808,11 +811,16 @@ def spread(items: list, count: int = 4) -> list:
 
 @router.get("/identify/gallery/{gallery_id}/faces")
 async def gallery_faces(gallery_id: str, performer_id: list[str] = Query(description="Every record of the person")):
-    """A few faces of one performer in this gallery, from the best to the worst match: the bad ones reveal a mix-up."""
+    """A few clear faces of one performer in this gallery, from the best to the worst match: the bad ones reveal a
+    mix-up."""
     gallery = await get_stash_client().get_gallery_by_id(gallery_id)
     if not gallery:
         raise HTTPException(status_code=404, detail="Gallery not found")
     faces = get_rec_db().get_performer_faces([str(img["id"]) for img in gallery["images"]], performer_id)
+    if any(f["quality"] is None for f in faces):
+        # Found by an old version: only checked when its picture is requested, and weak matches are often no face
+        faces = faces[:max(4, len(faces) // 2)]
+    faces = [f for f in faces if f["quality"] is None or f["quality"] >= CLEAR_FACE]
     return {"faces": [
         {"image_id": f["image_id"], "performer_id": f["performer_id"],
          "confidence": max(0.0, min(1.0, 1.0 - (f["distance"] if f["distance"] is not None else 1.0)))}
@@ -834,6 +842,43 @@ def portrait_box(size: tuple[int, int], x: float, y: float, w: float, h: float) 
     return round(left), round(top), round(left + width), round(top + height)
 
 
+def _overlap(a: tuple, b: tuple) -> float:
+    """Intersection over union of two (x, y, w, h) boxes."""
+    w = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
+    h = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
+    shared = max(w, 0) * max(h, 0)
+    return shared / ((a[2] * a[3] + b[2] * b[3] - shared) or 1)
+
+
+def _find_face_again(detected: list[DetectedFace], stored: tuple, img_w: int, img_h: int) -> tuple[tuple, float]:
+    """Correct position and quality of a face saved by an old version, which stored tilted faces as they were in the
+    rotated copy. Quality 0 if it isn't found anymore."""
+    best, result = 0.5, (stored, 0.0)
+    for face in detected:
+        position = face_position(face.bbox, img_w, img_h)
+        if not position:
+            continue
+        as_stored = face_position({**face.bbox, "rotation_applied": 0}, img_w, img_h)
+        overlap = max(_overlap(position, stored), _overlap(as_stored, stored))
+        if overlap > best:
+            best, result = overlap, (position, face_quality(face))
+    return result
+
+
+async def _check_old_face(face: dict, img: np.ndarray) -> dict:
+    """Look for a face saved by an old version again, once, and remember the outcome."""
+    _refuse_if_low_memory()
+    with memory_guard.in_use():
+        await _require_models()
+        async with _gpu_compute_lock():
+            detected = await asyncio.to_thread(_detector.generator.detect_faces, img)
+    keys = ("bbox_x", "bbox_y", "bbox_w", "bbox_h")
+    height, width = img.shape[:2]
+    position, quality = _find_face_again(detected, tuple(face[k] for k in keys), width, height)
+    get_rec_db().update_performer_face(face["image_id"], face["performer_id"], position, quality)
+    return {**face, **dict(zip(keys, position)), "quality": quality}
+
+
 async def face_picture(image_id: str, performer_id: str, portrait: bool = False) -> bytes:
     """JPEG of the face a performer was recognized by in an image: a small close-up, or a photo for their profile."""
     face = next(iter(get_rec_db().get_performer_faces([image_id], [performer_id])), None)
@@ -842,8 +887,8 @@ async def face_picture(image_id: str, performer_id: str, portrait: bool = False)
     if not url:
         raise HTTPException(status_code=404, detail="Face not found")
 
-    def crop(data: bytes) -> bytes:
-        img = Image.fromarray(load_image(data, SCAN_MAX_SIDE))  # the same size as in the scan
+    def crop(pixels: np.ndarray) -> bytes:
+        img = Image.fromarray(pixels)
         box = (face["bbox_x"] * img.width, face["bbox_y"] * img.height,
                face["bbox_w"] * img.width, face["bbox_h"] * img.height)
         sub = img.crop(portrait_box(img.size, *box)) if portrait else _crop_face(img, *box)
@@ -857,7 +902,12 @@ async def face_picture(image_id: str, performer_id: str, portrait: bool = False)
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.get(url, headers={"ApiKey": _stash_api_key} if _stash_api_key else {})
             resp.raise_for_status()
-        return await asyncio.to_thread(crop, resp.content)
+        pixels = await asyncio.to_thread(load_image, resp.content, SCAN_MAX_SIDE)  # the same size as in the scan
+        if face["quality"] is None:
+            face = await _check_old_face(face, pixels)
+        if face["quality"] < CLEAR_FACE:
+            raise HTTPException(status_code=404, detail="No clear face in this image")
+        return await asyncio.to_thread(crop, pixels)
 
 
 @router.get("/gallery-face-crop/{image_id}/{performer_id}")

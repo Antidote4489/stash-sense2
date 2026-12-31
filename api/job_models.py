@@ -202,6 +202,17 @@ _register(
 )
 
 _register(
+    "duplicate_galleries",
+    "Duplicate Gallery Detection",
+    "Finds galleries with the same images. Resized copies need Stash's perceptual hashes for images",
+    ResourceType.LIGHT,
+    JobPriority.NORMAL,
+    schedulable=True,
+    default_interval_hours=168,
+    allowed_intervals=INTERVALS_INFREQUENT,
+)
+
+_register(
     "upstream_performer_changes",
     "Upstream Performer Change Detection",
     "Detects field changes from stash-box sources",

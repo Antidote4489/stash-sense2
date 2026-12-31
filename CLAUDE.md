@@ -124,7 +124,7 @@ Two components talking to one Stash instance:
 
 **Two databases:**
 - `performers.db` — Read-only, distributed via GitHub Releases on `AnonTester/stash-sense-data`. Face metadata, stash-box IDs, usearch ANN indices (buffalo_l: one 512-dim embedding per face). Built and published by a **separate, private** repo — `stash-sense-data-gen` — which crawls stash-box endpoints, embeds new/changed faces, and cuts a dated release (full + delta zips) roughly biweekly via cron. This repo's `database_updater.py` is what checks that release repo for updates; it has no involvement in producing them. See `stash-sense-data-gen`'s own `CLAUDE.md` for that pipeline's deployment/scheduling/publishing details — don't duplicate that documentation here.
-- `stash_sense.db` — Read-write, user-local. Recommendations, watermarks, upstream snapshots, scene fingerprints (full per-person candidate match list, not just a best-match summary — see `scene_fingerprint_matches`), and the scene face-embedding cache (see "Face identification caching" below). Schema version 28 (`recommendations_db.py`). Survives face DB updates.
+- `stash_sense.db` — Read-write, user-local. Recommendations, watermarks, upstream snapshots, scene fingerprints (full per-person candidate match list, not just a best-match summary — see `scene_fingerprint_matches`), and the scene face-embedding cache (see "Face identification caching" below). Schema version 29 (`recommendations_db.py`). Survives face DB updates.
 
 **Startup sequence (`main.py`):** Hardware detection → model manager init → ResourceManager registration → recommendations DB init → settings system → StashBox connection manager → queue manager start. Face recognition eager-loads in the background right after settings init (a non-blocking `asyncio.create_task`, not gated on any request) — `/health`'s `face_recognition_loading` flag covers the loading-in-progress window; a request arriving mid-load just waits on that same in-flight load. Only the *unload* side stays lazy, governed by `idle_unload_minutes`.
 
@@ -240,7 +240,7 @@ Translation: `recommendations_router.py:update_performer_fields()`
 
 - `api/main.py` — App entry point, lifespan, router wiring, eager-load setup
 - `api/recommendations_router.py` — All recommendation API endpoints
-- `api/recommendations_db.py` — SQLite layer (schema v28), migrations
+- `api/recommendations_db.py` — SQLite layer (schema v29), migrations
 - `api/queue_router.py` / `api/queue_manager.py` — Job queue API and execution engine
 - `api/job_models.py` — `JOB_REGISTRY` and all job type definitions
 - `api/base_job.py` — `BaseJob` ABC and `JobContext`

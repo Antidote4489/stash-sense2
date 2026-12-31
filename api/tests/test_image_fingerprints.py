@@ -479,7 +479,8 @@ def test_saving_many_images_at_once_replaces_earlier_results(tmp_path, monkeypat
     monkeypatch.setattr(rr, "rec_db", db)
 
     def face(performer, distance=0.2):
-        return NS(matches=[NS(stashdb_id=performer, combined_score=distance)], face=NS(bbox=dict(x=10, y=20, w=30, h=40)))
+        return NS(matches=[NS(stashdb_id=performer, combined_score=distance)],
+                  face=NS(bbox=dict(x=10, y=20, w=30, h=40), confidence=0.8, yaw=0.0))
 
     unknown = NS(matches=[], face=None)
     rr.save_image_fingerprints("g", [("1", (200, 100), [face("a"), unknown]), ("2", (200, 100), [])], "v1")
@@ -489,4 +490,4 @@ def test_saving_many_images_at_once_replaces_earlier_results(tmp_path, monkeypat
     assert db.get_image_fingerprint("1")["db_version"] == "v2"
     assert db.get_image_fingerprint("2")["faces_detected"] == 0
     (row,) = db.get_image_fingerprint_faces("1")
-    assert (row["performer_id"], row["distance"], row["bbox_x"], row["bbox_h"]) == ("b", 0.4, 0.1, 0.2)
+    assert (row["performer_id"], row["distance"], row["bbox_x"], row["bbox_h"]) == ("b", 0.3, 0.1, 0.2)

@@ -23,8 +23,8 @@ def stash(tmp_path):
     db = RecommendationsDB(tmp_path / "test.db")
     box = (0.6, 0.4, 0.1, 0.2)
     db.save_image_fingerprints("1", None, [
-        *((str(i), 1, [("a", 1 - i / 20, i / 20, *box)]) for i in range(1, 11)),
-        ("11", 1, [("b", 0.1, 0.9, *box)]), ("99", 1, [("a", 1.0, 0.0, *box)]),
+        *((str(i), 1, [("a", 1 - i / 20, i / 20, *box, 0.8)]) for i in range(1, 11)),
+        ("11", 1, [("b", 0.1, 0.9, *box, 0.8)]), ("99", 1, [("a", 1.0, 0.0, *box, 0.8)]),
     ])
     client = MagicMock()
     client.get_gallery_by_id = AsyncMock(return_value={"images": [{"id": str(i)} for i in range(1, 13)]})
@@ -62,6 +62,38 @@ async def test_faces_of_all_merged_records_are_offered(stash):
     assert await _faces("a", "b") == [("1", "a"), ("4", "a"), ("8", "a"), ("11", "b")]
 
 
+async def test_unclear_faces_are_not_shown(stash):
+    rr.rec_db.update_performer_face("1", "a", (0.6, 0.4, 0.1, 0.2), 0.5)
+    assert await _faces("a") == [("2", "a"), ("5", "a"), ("7", "a"), ("10", "a")]
+    with pytest.raises(HTTPException) as e:
+        await ident.gallery_face_crop("1", "a")
+    assert e.value.status_code == 404
+
+
+@pytest.mark.parametrize("confidence, shown", [(0.8, True), (0.5, False)])
+async def test_face_of_an_old_version_is_looked_for_again(stash, confidence, shown):
+    """Those stored a tilted face where it was in the rotated copy: here (200, 300) instead of (600, 200)."""
+    with rr.rec_db._connection() as conn:
+        conn.execute("UPDATE image_fingerprint_faces SET quality = NULL, bbox_x = 0.2, bbox_y = 0.6 WHERE stash_image_id = '1'")
+    tilted = SimpleNamespace(
+        bbox={"x": 200, "y": 300, "w": 100, "h": 100, "rotation_applied": 90.0}, confidence=confidence, yaw=0.0)
+    other = SimpleNamespace(bbox={"x": 0, "y": 0, "w": 90, "h": 90, "rotation_applied": 90.0}, confidence=0.9, yaw=0.0)
+    detector = MagicMock()
+    detector.generator.detect_faces.return_value = [other, tilted]
+    with patch.object(ident, "_detector", detector), patch.object(ident, "_require_models", AsyncMock()):
+        for _ in range(2):
+            if shown:
+                crop = Image.open(io.BytesIO((await ident.gallery_face_crop("1", "a")).body))
+                r, g, b = crop.getpixel((crop.width // 2, crop.height // 2))
+                assert r > 200 and g < 60 and b < 60
+            else:
+                with pytest.raises(HTTPException) as e:
+                    await ident.gallery_face_crop("1", "a")
+                assert e.value.status_code == 404
+    detector.generator.detect_faces.assert_called_once()  # the outcome is remembered
+    assert (("1", "a") in await _faces("a")) is shown
+
+
 async def test_crop_shows_the_face(stash):
     response = await ident.gallery_face_crop("1", "a")
     crop = Image.open(io.BytesIO(response.body))
@@ -85,7 +117,7 @@ def test_position_of_a_tilted_face_refers_to_the_original_image(tmp_path):
     """Tilted faces are found on a rotated copy, whose coordinates mean nothing for the image itself."""
     db = RecommendationsDB(tmp_path / "test.db")
     # A quarter turn counter-clockwise of a 1000x500 image: what was at (600-700, 200-300) is at (200-300, 300-400)
-    face = SimpleNamespace(bbox={"x": 200, "y": 300, "w": 100, "h": 100, "rotation_applied": 90.0})
+    face = SimpleNamespace(bbox={"x": 200, "y": 300, "w": 100, "h": 100, "rotation_applied": 90.0}, confidence=0.8, yaw=0.0)
     match = SimpleNamespace(stashdb_id="a", combined_score=0.1)
     with patch.object(rr, "rec_db", db):
         rr.save_image_fingerprints("1", [("1", (500, 1000), [SimpleNamespace(face=face, matches=[match])])])

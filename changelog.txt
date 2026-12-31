@@ -1,5 +1,16 @@
 ## 2026-12-31
 
+### 0.56.0 (sidecar)
+- Feature: Duplicate Gallery Detection finds galleries with the same images, also if one contains the other. Resized
+  copies are found if Stash has perceptual hashes for images.
+- Fix: face pictures of gallery matches often showed no face, or a bad one. Unclear faces are left out now, and those
+  found by older versions are checked and corrected when they are first shown, without a new scan.
+- Fix: if a performer was found twice in an image, the worse match was kept.
+
+### 0.48.0 (plugin)
+- Feature: "Duplicate Galleries" shows both copies with number of images, resolution, size and path (now requires sidecar
+  v0.56.0+).
+
 ### 0.47.0 (plugin)
 - Feature: the list of Gallery Face Recommendations loads the pictures of its first 5 galleries in the background, so
   they open faster on servers with slow disks.
