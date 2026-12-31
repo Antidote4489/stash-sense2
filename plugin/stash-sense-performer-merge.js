@@ -101,11 +101,39 @@
 
   const sameFace = (a, b) => a.image_id === b.image_id && a.performer_id === b.performer_id;
 
+  const fetchFaces = (galleryId, ids) => once(`faces|${galleryId}|${ids.join(',')}`,
+    () => apiCall('gallery_faces', { gallery_id: galleryId, performer_ids: ids }));
+  const fetchCrop = (face) => once(`crop|${face.image_id}|${face.performer_id}`,
+    () => apiCall('gallery_face_crop', { image_id: face.image_id, performer_id: face.performer_id }));
+
+  let preloadRun = 0;
+
+  /** Load the pictures of these gallery recommendations before they are opened. Replaces an earlier call. */
+  async function preload(recs) {
+    const run = ++preloadRun;
+    for (const rec of recs) {
+      const galleryId = rec.details.gallery_id || rec.target_id;
+      for (const c of rec.details.candidates.filter(c => c.status === 'pending')) {
+        const photo = photoUrl(c);
+        if (photo) new Image().src = SS.thumbnailUrl(photo);
+        try {
+          const { faces } = await fetchFaces(galleryId, c.member_ids || [c.stashdb_id]);
+          // One at a time, so that an opened gallery doesn't have to wait for these
+          for (const face of faces) {
+            if (run !== preloadRun) return;
+            await fetchCrop(face).catch(() => {});
+          }
+        } catch (e) { /* tried again when the gallery is opened */ }
+        if (run !== preloadRun) return;
+      }
+    }
+  }
+
   async function fillStrip(strip, galleryId) {
     const ids = JSON.parse(strip.dataset.faceIds);
     try {
       const { faces: found } = ids.length
-        ? await once(`faces|${galleryId}|${ids.join(',')}`, () => apiCall('gallery_faces', { gallery_id: galleryId, performer_ids: ids }))
+        ? await fetchFaces(galleryId, ids)
         : { faces: [] };
       const faces = [...found]; // `found` stays cached
       const photo = strip.dataset.photoKey && photos.get(`${galleryId}|${strip.dataset.photoKey}`);
@@ -121,8 +149,7 @@
       const slots = Array.from(strip.children);
       await Promise.all(faces.map(async (f, i) => {
         try {
-          const { data_uri: src } = await once(`crop|${f.image_id}|${f.performer_id}`,
-            () => apiCall('gallery_face_crop', { image_id: f.image_id, performer_id: f.performer_id }));
+          const { data_uri: src } = await fetchCrop(f);
           const img = document.createElement('img');
           img.src = src;
           img.alt = '';
@@ -584,7 +611,7 @@
   if (SS.getRoute().type === 'plugin') setTimeout(injectTab, 900);
 
   SS.PerformerMerge = {
-    matchFacesHtml, photoUrl, loadFaces, mergedHtml, buttonHtml, start, showHints, applyLinks, applyPhoto, reportMissing,
+    matchFacesHtml, photoUrl, loadFaces, preload, mergedHtml, buttonHtml, start, showHints, applyLinks, applyPhoto, reportMissing,
     forgetFaces: () => loaded.clear(),
   };
 })();

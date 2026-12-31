@@ -2182,6 +2182,10 @@
         listContent.appendChild(card);
       }
 
+      if (currentState.type === 'gallery_face_match' && currentState.status === 'pending') {
+        SS.PerformerMerge.preload(recommendations.slice(0, 5));
+      }
+
       // Duplicate-scenes bulk selection: toggle "Dismiss Selected" visibility
       // as checkboxes change, and wire the dismiss action itself.
       if (currentState.type === 'duplicate_scenes' && currentState.status === 'pending') {
