@@ -1,5 +1,13 @@
 ## 2026-12-31
 
+### 0.48.1 (plugin)
+- Improvement: accepting, dismissing or merging a recommendation returns to the list at once instead of after 1.5
+  seconds. The confirmation is shown there as a notification.
+
+### 0.56.1 (sidecar)
+- Improvement: adding a performer from StashDB no longer asks about library performers with the same name or alias that
+  are linked to someone else on StashDB. If the names are identical, the new one gets a disambiguation.
+
 ### 0.56.0 (sidecar)
 - Feature: Duplicate Gallery Detection finds galleries with the same images, also if one contains the other. Resized
   copies are found if Stash has perceptual hashes for images.

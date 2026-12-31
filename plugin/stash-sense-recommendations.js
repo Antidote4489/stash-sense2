@@ -1936,12 +1936,9 @@
         try {
           RecommendationsAPI.fingerprintMatchStats().catch(() => null);
           const result = await RecommendationsAPI.acceptAllFingerprintMatches();
-          acceptAllFpBtn.textContent = `Accepted ${result.accepted_count}!`;
-          acceptAllFpBtn.classList.add('ss-btn-success');
+          showToast(`Accepted ${result.accepted_count}!`, 'success');
           invalidateListCache();
-          setTimeout(() => {
-            renderCurrentView(document.getElementById('ss-recommendations'));
-          }, 1500);
+          renderCurrentView(document.getElementById('ss-recommendations'));
         } catch (e) {
           acceptAllFpBtn.textContent = `Failed: ${e.message}`;
           acceptAllFpBtn.classList.add('ss-btn-error');
@@ -1975,12 +1972,9 @@
           try {
             const result = await RecommendationsAPI.batchDismiss(currentState.type, permanent);
             overlay.remove();
-            dismissAllBtn.textContent = `Dismissed ${result.dismissed_count}!`;
-            dismissAllBtn.disabled = true;
+            showToast(`Dismissed ${result.dismissed_count}!`, 'success');
             invalidateListCache();
-            setTimeout(() => {
-              renderCurrentView(document.getElementById('ss-recommendations'));
-            }, 1500);
+            renderCurrentView(document.getElementById('ss-recommendations'));
           } catch (e) {
             overlay.remove();
             dismissAllBtn.textContent = `Failed: ${e.message}`;
@@ -2218,11 +2212,9 @@
             dismissSelectedBtn.textContent = 'Dismissing...';
             try {
               const result = await RecommendationsAPI.dismissDuplicateSceneGroup(allGroupIds, 'User dismissed');
-              dismissSelectedBtn.textContent = `Dismissed ${result.dismissed_count}!`;
+              showToast(`Dismissed ${result.dismissed_count}!`, 'success');
               invalidateListCache();
-              setTimeout(() => {
-                renderCurrentView(document.getElementById('ss-recommendations'));
-              }, 1200);
+              renderCurrentView(document.getElementById('ss-recommendations'));
             } catch (e) {
               dismissSelectedBtn.textContent = `Failed: ${e.message}`;
               setTimeout(() => {
@@ -2887,7 +2879,7 @@
           console.warn('[Stash Sense] Recommendation already removed by the destroy hook before resolve landed -- merge still succeeded.');
         }
 
-        showSuccessAndReturn(btn, 'Merged!', rec.id);
+        showSuccessAndReturn('Merged!', rec.id);
       } catch (e) {
         btn.textContent = `Failed: ${e.message}`;
         btn.classList.add('ss-btn-error');
@@ -2958,7 +2950,7 @@
       btn.disabled = true;
       try {
         await RecommendationsAPI.dismiss(rec.id, 'User dismissed');
-        showSuccessAndReturn(btn, 'Dismissed!', rec.id);
+        showSuccessAndReturn('Dismissed!', rec.id);
       } catch (err) {
         btn.textContent = `Failed: ${err.message}`;
         btn.disabled = false;
@@ -3060,7 +3052,7 @@
               deleted_file_ids: fileIdsToDelete,
             });
 
-            showSuccessAndReturn(btn, 'Deleted!', rec.id);
+            showSuccessAndReturn('Deleted!', rec.id);
           } catch (e) {
             const errMsg = e.message || '';
             // If file already deleted, resolve the recommendation anyway
@@ -3071,7 +3063,7 @@
                   deleted_file_ids: fileIdsToDelete,
                   note: 'Files already deleted',
                 });
-                showSuccessAndReturn(btn, 'Already deleted - resolved', rec.id);
+                showSuccessAndReturn('Already deleted - resolved', rec.id);
                 return;
               } catch (_) { /* fall through to error display */ }
             }
@@ -3436,8 +3428,6 @@
               ? mergeResult.delete_failures
               : [];
             if (deleteWarnings.length) {
-              buttonEl.textContent = 'Merged';
-              buttonEl.classList.add('ss-btn-success');
               showToast(
                 'Source merged, but some other matches could not be deleted: ' +
                   deleteWarnings.map(function(item) {
@@ -3447,11 +3437,11 @@
                 'warning',
                 6000,
               );
-              setTimeout(returnToRecommendationList, 1500);
+              returnToRecommendationList();
               return;
             }
 
-            showSuccessAndReturn(buttonEl, 'Merged!', rec.id);
+            showSuccessAndReturn('Merged!', rec.id);
           } catch (e) {
             buttonEl.textContent = 'Failed: ' + e.message;
             buttonEl.classList.add('ss-btn-error');
@@ -3557,7 +3547,7 @@
                   selectedRecIds,
                   unselectedRecIds,
                 );
-                showSuccessAndReturn(keepMergeBtn, 'Merged!', rec.id);
+                showSuccessAndReturn('Merged!', rec.id);
               } catch (e) {
                 keepMergeBtn.textContent = 'Failed: ' + e.message;
                 keepMergeBtn.classList.add('ss-btn-error');
@@ -3583,7 +3573,7 @@
                   activeMatches.map(function(match) { return match.recommendation_id; }),
                   true,
                 );
-                showSuccessAndReturn(deleteBtn, 'Deleted!', rec.id);
+                showSuccessAndReturn('Deleted!', rec.id);
               } catch (e) {
                 deleteBtn.textContent = 'Failed: ' + e.message;
                 deleteBtn.classList.add('ss-btn-error');
@@ -4057,12 +4047,12 @@
 
 
   /**
-   * Mark a button as successful and navigate back to the recommendation list
-   * after a short delay. Replaces the repeated setTimeout + navigate pattern.
+   * Go back to the recommendation list at once after an action succeeded, with
+   * `successText` as a notification there (null: the caller already showed one).
    *
    * `recId` must be the id of the recommendation this action just resolved,
    * captured by the caller up front -- not read from `currentState.selectedRec`
-   * inside the timeout callback. The Back button (and opening a different
+   * once the action is done. The Back button (and opening a different
    * recommendation) both null out/replace `currentState.selectedRec`
    * synchronously, and nothing stops the user from doing that manually
    * during this 1.5s window (there's no button-disable/nav-lock while it
@@ -4075,35 +4065,25 @@
    * recommendation that had shown up in the meantime, which read as the old
    * one being "replaced."
    */
-  function showSuccessAndReturn(buttonEl, successText, recId) {
-    buttonEl.textContent = successText;
-    buttonEl.classList.add('ss-btn-success');
-    const targetId = recId ?? currentState.selectedRec?.id;
-    setTimeout(() => {
-      // The action that got us here (accept/merge/resolve/etc.) already
-      // succeeded server-side -- drop this one recommendation from the
-      // cached list instead of invalidating it, so returning to the list
-      // is instant and doesn't reorder/reload everything else. Do this
-      // unconditionally, regardless of where the user has navigated to
-      // since the action was triggered.
-      removeFromListCache(targetId);
-      if (currentState.selectedRec?.id === targetId) {
-        // Still sitting on this recommendation's own detail view -- auto-
-        // return to the list, as before.
-        currentState.view = 'list';
-        currentState.selectedRec = null;
-        renderCurrentView(document.getElementById('ss-recommendations'));
-      } else if (currentState.view === 'list' && !currentState.selectedRec) {
-        // User already navigated back to the list manually before this
-        // timer fired. The cache has only just been corrected above, so
-        // re-render now or the resolved item keeps showing until some
-        // other action/refetch happens to fix it.
-        renderCurrentView(document.getElementById('ss-recommendations'));
-      }
-      // Otherwise the user moved on to a different recommendation's detail
-      // view (or elsewhere entirely) -- the cache is now correct for next
-      // time, but don't yank them out of what they're currently looking at.
-    }, 1500);
+  function showSuccessAndReturn(successText, recId) {
+    showToast(successText, 'success');
+    // The action already succeeded server-side -- drop this one recommendation
+    // from the cached list instead of invalidating it, so returning to the list
+    // is instant and doesn't reorder/reload everything else. Do this regardless
+    // of where the user has navigated to since the action was triggered.
+    removeFromListCache(recId);
+    const page = document.getElementById('ss-recommendations');
+    if (!page) return; // left the plugin meanwhile
+    if (currentState.selectedRec?.id === recId) {
+      currentState.view = 'list';
+      currentState.selectedRec = null;
+      renderCurrentView(page);
+    } else if (currentState.view === 'list' && !currentState.selectedRec) {
+      // Already back in the list, which still shows the resolved item
+      renderCurrentView(page);
+    }
+    // Otherwise the user moved on to a different recommendation: don't yank
+    // them out of what they're currently looking at.
   }
 
   function showToast(message, type = 'info', durationMs = 3200) {
@@ -4557,7 +4537,7 @@
           applyBtn.disabled = true;
           applyBtn.textContent = upstreamStatus === 'deleted' ? 'Reviewing...' : 'Resolving...';
           await RecommendationsAPI.resolve(rec.id, 'accepted_no_changes', {});
-          showSuccessAndReturn(applyBtn, upstreamStatus === 'deleted' ? 'Reviewed' : 'Done!', rec.id);
+          showSuccessAndReturn(upstreamStatus === 'deleted' ? 'Reviewed' : 'Done!', rec.id);
         } catch (e) {
           applyBtn.textContent = `Failed: ${e.message}`;
           applyBtn.classList.add('ss-btn-error');
@@ -4575,7 +4555,7 @@
           applyBtn.textContent = 'Relinking...';
           await RecommendationsAPI.updatePerformer(performerId, fields);
           await RecommendationsAPI.resolve(rec.id, 'relinked', { stash_ids: fields.stash_ids });
-          showSuccessAndReturn(applyBtn, 'Relinked!', rec.id);
+          showSuccessAndReturn('Relinked!', rec.id);
         } catch (e) {
           errorDiv.innerHTML = `<div>${escapeHtml(e.message)}</div>`;
           errorDiv.style.display = 'block';
@@ -4642,7 +4622,7 @@
             try {
               await RecommendationsAPI.updatePerformer(performerId, fields);
               await RecommendationsAPI.resolve(rec.id, 'applied', { fields, auto_merged: conflictId });
-              showSuccessAndReturn(applyBtn, 'Merged & Applied!', rec.id);
+              showSuccessAndReturn('Merged & Applied!', rec.id);
             } catch (updateErr) {
               errorDiv.innerHTML = `<div>${escapeHtml(updateErr.message)}</div>`;
               errorDiv.style.display = 'block';
@@ -4701,7 +4681,7 @@
               try {
                 await RecommendationsAPI.resolve(rec.id, 'applied', { skipped_name: true, no_other_fields: true });
                 applyBtn.disabled = true;
-                showSuccessAndReturn(applyBtn, 'Resolved (name skipped)', rec.id);
+                showSuccessAndReturn('Resolved (name skipped)', rec.id);
               } catch (resolveErr) {
                 errorDiv.innerHTML = `<div>${escapeHtml(resolveErr.message)}</div>`;
                 errorDiv.style.display = 'block';
@@ -4717,7 +4697,7 @@
             try {
               await RecommendationsAPI.updatePerformer(performerId, safeFields);
               await RecommendationsAPI.resolve(rec.id, 'applied', { fields: safeFields, skipped_name: true });
-              showSuccessAndReturn(applyBtn, 'Applied!', rec.id);
+              showSuccessAndReturn('Applied!', rec.id);
             } catch (updateErr) {
               errorDiv.innerHTML = `<div>${escapeHtml(updateErr.message)}</div>`;
               errorDiv.style.display = 'block';
@@ -4734,7 +4714,7 @@
         const result = await RecommendationsAPI.updatePerformer(performerId, fields);
         await RecommendationsAPI.resolve(rec.id, 'applied', { fields });
 
-        showSuccessAndReturn(applyBtn, result?.auto_merged ? 'Merged & Applied!' : 'Applied!', rec.id);
+        showSuccessAndReturn(result?.auto_merged ? 'Merged & Applied!' : 'Applied!', rec.id);
       } catch (e) {
         let errorMsg = e.message;
         if (errorMsg.includes('different disambiguation') || errorMsg.includes('cannot be auto-merged')) {
@@ -5021,7 +5001,7 @@
           applyBtn.disabled = true;
           applyBtn.textContent = 'Resolving...';
           await RecommendationsAPI.resolve(rec.id, 'accepted_no_changes', {});
-          showSuccessAndReturn(applyBtn, 'Done!', rec.id);
+          showSuccessAndReturn('Done!', rec.id);
         } catch (e) {
           applyBtn.textContent = `Failed: ${e.message}`;
           applyBtn.classList.add('ss-btn-error');
@@ -5037,7 +5017,7 @@
         await RecommendationsAPI.updateTag(tagId, fields);
         await RecommendationsAPI.resolve(rec.id, 'applied', { fields });
 
-        showSuccessAndReturn(applyBtn, 'Applied!', rec.id);
+        showSuccessAndReturn('Applied!', rec.id);
       } catch (e) {
         errorDiv.innerHTML = `<div>${escapeHtml(e.message)}</div>`;
         errorDiv.style.display = 'block';
@@ -5287,7 +5267,7 @@
           applyBtn.disabled = true;
           applyBtn.textContent = 'Resolving...';
           await RecommendationsAPI.resolve(rec.id, 'accepted_no_changes', {});
-          showSuccessAndReturn(applyBtn, 'Done!', rec.id);
+          showSuccessAndReturn('Done!', rec.id);
         } catch (e) {
           applyBtn.textContent = `Failed: ${e.message}`;
           applyBtn.classList.add('ss-btn-error');
@@ -5302,7 +5282,7 @@
         await RecommendationsAPI.updateStudio(studioId, fields, details.endpoint);
         await RecommendationsAPI.resolve(rec.id, 'applied', { fields });
 
-        showSuccessAndReturn(applyBtn, 'Applied!', rec.id);
+        showSuccessAndReturn('Applied!', rec.id);
       } catch (e) {
         errorDiv.innerHTML = `<div>${escapeHtml(e.message)}</div>`;
         errorDiv.style.display = 'block';
@@ -6238,7 +6218,7 @@
           applyBtn.disabled = true;
           applyBtn.textContent = 'Resolving...';
           await RecommendationsAPI.resolve(rec.id, 'accepted_no_changes', {});
-          showSuccessAndReturn(applyBtn, 'Done!', rec.id);
+          showSuccessAndReturn('Done!', rec.id);
         } catch (e) {
           const msg = String(e?.message || e || '');
           // See renderDetail's own comment on this same prefix match.
@@ -6263,7 +6243,7 @@
         await RecommendationsAPI.updateScene(sceneId, fields, performerIds, tagIds, studioId);
         await RecommendationsAPI.resolve(rec.id, 'applied', { fields });
 
-        showSuccessAndReturn(applyBtn, 'Applied!', rec.id);
+        showSuccessAndReturn('Applied!', rec.id);
       } catch (e) {
         const msg = String(e?.message || e || '');
         // See renderDetail's own comment on the "recommendation removed because" prefix match.
@@ -6772,7 +6752,7 @@
         const successMsg = result?.metadata_applied === false
           ? 'Linked — metadata needs manual review in Upstream Scene Changes'
           : 'Accepted!';
-        showSuccessAndReturn(acceptBtn, successMsg, rec.id);
+        showSuccessAndReturn(successMsg, rec.id);
       } catch (e) {
         acceptBtn.textContent = `Failed: ${e.message}`;
         acceptBtn.classList.add('ss-btn-error');
@@ -6787,7 +6767,7 @@
       dismissBtn.textContent = 'Dismissing...';
       try {
         await RecommendationsAPI.dismiss(rec.id);
-        showSuccessAndReturn(dismissBtn, 'Dismissed!', rec.id);
+        showSuccessAndReturn('Dismissed!', rec.id);
       } catch (e) {
         dismissBtn.textContent = `Failed: ${e.message}`;
         dismissBtn.classList.add('ss-btn-error');
@@ -6967,9 +6947,9 @@
     // Undecided performers remain -> stay here, without asking the sidecar for
     // what is already known; otherwise the gallery has left the Pending tab,
     // so go back to the list.
-    const afterChange = (btn, status, doneText) => {
+    const afterChange = (status, doneText) => {
       if (status !== 'pending') {
-        showSuccessAndReturn(btn, doneText, rec.id);
+        showSuccessAndReturn(doneText, rec.id);
         return true;
       }
       const keepTags = wantsTags();
@@ -6998,7 +6978,7 @@
         c.status = 'accepted';
         c.local_performer_id = result.local_performer_ids?.[c.key] || c.local_performer_id;
       });
-      return afterChange(btn, result.status, 'Added!');
+      return afterChange(result.status, null);
     });
 
     container.querySelectorAll('.ss-gfm-accept-btn').forEach(btn => {
@@ -7011,7 +6991,7 @@
       btn.addEventListener('click', () => run(btn, dismissing ? 'Dismissing...' : 'Undismissing...', async () => {
         const result = await RecommendationsAPI.setGalleryCandidateDismissed(rec.id, c.key, dismissing);
         c.status = dismissing ? 'dismissed' : 'pending';
-        return afterChange(btn, result.status, 'Dismissed!');
+        return afterChange(result.status, 'Dismissed!');
       }));
     });
 
@@ -7056,13 +7036,13 @@
     const dismissBtn = container.querySelector('#ss-gfm-dismiss-gallery-btn');
     dismissBtn?.addEventListener('click', () => run(dismissBtn, 'Dismissing...', async () => {
       await RecommendationsAPI.dismiss(rec.id, 'User dismissed');
-      return afterChange(dismissBtn, 'dismissed', 'Dismissed!');
+      return afterChange('dismissed', 'Dismissed!');
     }));
 
     const undismissBtn = container.querySelector('#ss-gfm-undismiss-gallery-btn');
     undismissBtn?.addEventListener('click', () => run(undismissBtn, 'Undismissing...', async () => {
       await RecommendationsAPI.undismissSceneFaceMatch(rec.id); // works for any recommendation id
-      showSuccessAndReturn(undismissBtn, 'Restored!', rec.id);
+      showSuccessAndReturn('Restored!', rec.id);
       return true;
     }));
   }
@@ -7545,7 +7525,7 @@
           showToast(result.detail || 'The matched performer no longer exists in Stash.', 'warning', 6000);
           return;
         }
-        showSuccessAndReturn(acceptBtn, 'Accepted!', rec.id);
+        showSuccessAndReturn('Accepted!', rec.id);
       } catch (e) {
         acceptBtn.textContent = `Failed: ${e.message}`;
         acceptBtn.classList.add('ss-btn-error');
@@ -7562,7 +7542,7 @@
           rejectBtn.textContent = 'Rejecting...';
           try {
             await RecommendationsAPI.rejectAllSceneFaceMatches(sceneId);
-            showSuccessAndReturn(rejectBtn, 'Rejected!', rec.id);
+            showSuccessAndReturn('Rejected!', rec.id);
           } catch (e) {
             rejectBtn.textContent = `Failed: ${e.message}`;
             rejectBtn.classList.add('ss-btn-error');

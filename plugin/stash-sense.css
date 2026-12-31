@@ -4798,6 +4798,10 @@ a.ss-detail-entity-link:hover {
   border-left: 3px solid #4dabf7;
 }
 
+.ss-toast-success {
+  border-left: 3px solid #2f9e44;
+}
+
 .ss-toast-warning {
   border-left: 3px solid #f59f00;
 }
