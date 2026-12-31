@@ -7,9 +7,67 @@ import base64
 import json
 import os
 import sys
-from urllib.parse import quote
+import urllib.error
+import urllib.request
+from urllib.parse import quote, unquote, urlsplit
 
-import requests
+
+# Stash starts this script for every request, and importing `requests` took longer than everything else in it.
+class RequestFailed(Exception):
+    pass
+
+
+class ConnectionFailed(RequestFailed):
+    pass
+
+
+class RequestTimeout(RequestFailed):
+    pass
+
+
+class Response:
+    def __init__(self, raw):
+        self.status_code = raw.status
+        self.headers = raw.headers
+        self.content = raw.read()
+        self.ok = raw.status < 300
+        self.text = self.content.decode("utf-8", errors="replace")
+
+    def json(self):
+        try:
+            return json.loads(self.text)
+        except ValueError as e:
+            raise RequestFailed(f"Invalid answer: {e}") from e
+
+
+def http(method, url, data=None, timeout=30, headers=None):
+    """One HTTP request; `data` is sent as JSON. Error statuses are returned, not raised."""
+    headers = dict(headers or {})
+    try:
+        parts = urlsplit(url)
+        if "@" in parts.netloc:
+            login, host = parts.netloc.rsplit("@", 1)
+            url = parts._replace(netloc=host).geturl()
+            headers["Authorization"] = "Basic " + base64.b64encode(unquote(login).encode()).decode()
+        body = None
+        if data is not None:
+            body = json.dumps(data).encode()
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(
+            quote(url, safe="!#$%&'()*+,/:;=?@[]~"), data=body, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as raw:
+                return Response(raw)
+        except urllib.error.HTTPError as e:
+            with e:
+                return Response(e)
+    except Exception as e:
+        reason = getattr(e, "reason", e)
+        if isinstance(reason, TimeoutError):
+            raise RequestTimeout(str(reason)) from e
+        if isinstance(e, (urllib.error.URLError, ConnectionError)):
+            raise ConnectionFailed(str(reason)) from e
+        raise RequestFailed(str(e)) from e
 
 
 def main():
@@ -76,11 +134,7 @@ def main():
         )
     elif mode == "gallery_faces":
         ids = "&".join(f"performer_id={path_part(i)}" for i in args.get("performer_ids", []))
-        result = sidecar_get(sidecar_url, f"/identify/gallery/{path_part(args.get('gallery_id'))}/faces?{ids}", timeout=60)
-    elif mode == "gallery_face_crop":
-        result = sidecar_image(
-            sidecar_url, f"/gallery-face-crop/{path_part(args.get('image_id'))}/{path_part(args.get('performer_id'))}",
-            timeout=60)
+        result = sidecar_get(sidecar_url, f"/identify/gallery/{path_part(args.get('gallery_id'))}/faces?pictures=true&{ids}", timeout=180)
     elif mode == "performer_links_list":
         result = sidecar_get(sidecar_url, "/performer-links")
     elif mode in ("performer_links_compare", "performer_links_merge", "performer_links_apply", "performer_links_photo",
@@ -364,17 +418,18 @@ def _get_sidecar_url(server):
         host = server.get("Host") or "localhost"
         if host == "0.0.0.0":
             host = "localhost"
-        cookies = {}
+        headers = {}
         session_cookie = server.get("SessionCookie")
         if session_cookie and session_cookie.get("Value"):
-            cookies["session"] = session_cookie["Value"]
-        response = requests.post(
-            f"{scheme}://{host}:{port}/graphql",
-            json={"query": "query { configuration { plugins } }"},
-            cookies=cookies,
+            headers["Cookie"] = f"session={session_cookie['Value']}"
+        response = http(
+            "POST", f"{scheme}://{host}:{port}/graphql",
+            data={"query": "query { configuration { plugins } }"},
+            headers=headers,
             timeout=HOOK_SYNC_TIMEOUT,
         )
-        response.raise_for_status()
+        if not response.ok:
+            raise RequestFailed(f"HTTP {response.status_code}")
         plugins = response.json().get("data", {}).get("configuration", {}).get("plugins", {})
         return (plugins.get(PLUGIN_ID) or {}).get("sidecarUrl")
     except Exception as e:
@@ -449,27 +504,27 @@ def health_check(sidecar_url, plugin_version=None):
     plugin_changelog slice -- see release_info.py's own docstring for
     why this piggybacks on the health poll instead of a separate call."""
     try:
-        params = {"plugin_version": plugin_version} if plugin_version else None
-        response = requests.get(f"{sidecar_url}/health", params=params, timeout=10)
+        query = f"?plugin_version={path_part(plugin_version)}" if plugin_version else ""
+        response = http("GET", f"{sidecar_url}/health{query}", timeout=10)
         if response.ok:
             return response.json()
         return {"error": f"Health check failed: HTTP {response.status_code}"}
-    except requests.ConnectionError:
+    except ConnectionFailed:
         return {"error": "Connection refused - is Stash Sense running?"}
-    except requests.Timeout:
+    except RequestTimeout:
         return {"error": "Connection timed out"}
-    except requests.RequestException as e:
+    except RequestFailed as e:
         return {"error": f"Connection failed: {e}"}
 
 
 def database_info(sidecar_url):
     """Get database info from sidecar."""
     try:
-        response = requests.get(f"{sidecar_url}/database/info", timeout=10)
+        response = http("GET", f"{sidecar_url}/database/info", timeout=10)
         if response.ok:
             return response.json()
         return {"error": f"Failed to get database info: HTTP {response.status_code}"}
-    except requests.RequestException as e:
+    except RequestFailed as e:
         return {"error": f"Request failed: {e}"}
 
 
@@ -494,17 +549,17 @@ def path_part(value):
 def sidecar_image(sidecar_url, endpoint, timeout):
     """GET an image from the sidecar as a data URI."""
     try:
-        response = requests.get(f"{sidecar_url}{endpoint}", timeout=timeout)
+        response = http("GET", f"{sidecar_url}{endpoint}", timeout=timeout)
         if not response.ok:
             return {"error": f"HTTP {response.status_code}"}
         content_type = response.headers.get("content-type", "image/jpeg")
         encoded = base64.b64encode(response.content).decode("ascii")
         return {"data_uri": f"data:{content_type};base64,{encoded}"}
-    except requests.ConnectionError:
+    except ConnectionFailed:
         return {"error": "Connection refused - is Stash Sense running?"}
-    except requests.Timeout:
+    except RequestTimeout:
         return {"error": "Request timed out"}
-    except requests.RequestException as e:
+    except RequestFailed as e:
         return {"error": f"Request failed: {e}"}
 
 
@@ -514,11 +569,11 @@ def release_changelog(sidecar_url):
     full_changelog() docstring for why /health's changelog fields alone
     can't serve this (they're empty once you're already on the latest)."""
     try:
-        response = requests.get(f"{sidecar_url}/release/changelog", timeout=10)
+        response = http("GET", f"{sidecar_url}/release/changelog", timeout=10)
         if response.ok:
             return response.json()
         return {"error": f"Failed to get changelog: HTTP {response.status_code}"}
-    except requests.RequestException as e:
+    except RequestFailed as e:
         return {"error": f"Request failed: {e}"}
 
 
@@ -550,9 +605,9 @@ def identify_scene(sidecar_url, scene_id, num_frames=None, top_k=None, max_dista
 
         log(f"Identifying scene {scene_id}")
 
-        response = requests.post(
-            f"{sidecar_url}/identify/scene",
-            json=payload,
+        response = http(
+            "POST", f"{sidecar_url}/identify/scene",
+            data=payload,
             timeout=180,  # ffmpeg extraction can take a while
         )
 
@@ -569,11 +624,11 @@ def identify_scene(sidecar_url, scene_id, num_frames=None, top_k=None, max_dista
 
         return {"error": f"Identification failed: {error_detail}"}
 
-    except requests.ConnectionError:
+    except ConnectionFailed:
         return {"error": "Connection refused - is Stash Sense running?"}
-    except requests.Timeout:
+    except RequestTimeout:
         return {"error": "Request timed out - scene may be too long or sidecar is overloaded"}
-    except requests.RequestException as e:
+    except RequestFailed as e:
         return {"error": f"Request failed: {e}"}
 
 
@@ -596,9 +651,9 @@ def identify_frame(sidecar_url, image_base64, top_k=None, max_distance=None):
 
         log("Identifying captured frame")
 
-        response = requests.post(
-            f"{sidecar_url}/identify",
-            json=payload,
+        response = http(
+            "POST", f"{sidecar_url}/identify",
+            data=payload,
             timeout=30,
         )
 
@@ -613,11 +668,11 @@ def identify_frame(sidecar_url, image_base64, top_k=None, max_distance=None):
             error_detail = response.text or f"HTTP {response.status_code}"
         return {"error": f"Identification failed: {error_detail}"}
 
-    except requests.ConnectionError:
+    except ConnectionFailed:
         return {"error": "Connection refused - is Stash Sense running?"}
-    except requests.Timeout:
+    except RequestTimeout:
         return {"error": "Request timed out"}
-    except requests.RequestException as e:
+    except RequestFailed as e:
         return {"error": f"Request failed: {e}"}
 
 
@@ -630,9 +685,9 @@ def identify_image(sidecar_url, image_id):
         payload = {"image_id": str(image_id)}
         log(f"Identifying image {image_id}")
 
-        response = requests.post(
-            f"{sidecar_url}/identify/image",
-            json=payload,
+        response = http(
+            "POST", f"{sidecar_url}/identify/image",
+            data=payload,
             timeout=30,
         )
 
@@ -647,11 +702,11 @@ def identify_image(sidecar_url, image_id):
             error_detail = response.text or f"HTTP {response.status_code}"
         return {"error": f"Identification failed: {error_detail}"}
 
-    except requests.ConnectionError:
+    except ConnectionFailed:
         return {"error": "Connection refused - is Stash Sense running?"}
-    except requests.Timeout:
+    except RequestTimeout:
         return {"error": "Request timed out"}
-    except requests.RequestException as e:
+    except RequestFailed as e:
         return {"error": f"Request failed: {e}"}
 
 
@@ -660,7 +715,7 @@ def identify_image(sidecar_url, image_id):
 def sidecar_get(sidecar_url, endpoint, timeout=30):
     """GET request to sidecar."""
     try:
-        response = requests.get(f"{sidecar_url}{endpoint}", timeout=timeout)
+        response = http("GET", f"{sidecar_url}{endpoint}", timeout=timeout)
         if response.ok:
             return response.json()
         try:
@@ -668,20 +723,20 @@ def sidecar_get(sidecar_url, endpoint, timeout=30):
         except Exception:
             error_detail = response.text or f"HTTP {response.status_code}"
         return {"error": error_detail}
-    except requests.ConnectionError:
+    except ConnectionFailed:
         return {"error": "Connection refused - is Stash Sense running?"}
-    except requests.Timeout:
+    except RequestTimeout:
         return {"error": "Request timed out"}
-    except requests.RequestException as e:
+    except RequestFailed as e:
         return {"error": f"Request failed: {e}"}
 
 
 def sidecar_post(sidecar_url, endpoint, data=None, timeout=60):
     """POST request to sidecar."""
     try:
-        response = requests.post(
-            f"{sidecar_url}{endpoint}",
-            json=data,
+        response = http(
+            "POST", f"{sidecar_url}{endpoint}",
+            data=data,
             timeout=timeout,
         )
         if response.ok:
@@ -691,20 +746,20 @@ def sidecar_post(sidecar_url, endpoint, data=None, timeout=60):
         except Exception:
             error_detail = response.text or f"HTTP {response.status_code}"
         return {"error": error_detail}
-    except requests.ConnectionError:
+    except ConnectionFailed:
         return {"error": "Connection refused - is Stash Sense running?"}
-    except requests.Timeout:
+    except RequestTimeout:
         return {"error": "Request timed out"}
-    except requests.RequestException as e:
+    except RequestFailed as e:
         return {"error": f"Request failed: {e}"}
 
 
 def sidecar_put(sidecar_url, endpoint, data=None, timeout=30):
     """PUT request to sidecar."""
     try:
-        response = requests.put(
-            f"{sidecar_url}{endpoint}",
-            json=data,
+        response = http(
+            "PUT", f"{sidecar_url}{endpoint}",
+            data=data,
             timeout=timeout,
         )
         if response.ok:
@@ -714,18 +769,18 @@ def sidecar_put(sidecar_url, endpoint, data=None, timeout=30):
         except Exception:
             error_detail = response.text or f"HTTP {response.status_code}"
         return {"error": error_detail}
-    except requests.ConnectionError:
+    except ConnectionFailed:
         return {"error": "Connection refused - is Stash Sense running?"}
-    except requests.Timeout:
+    except RequestTimeout:
         return {"error": "Request timed out"}
-    except requests.RequestException as e:
+    except RequestFailed as e:
         return {"error": f"Request failed: {e}"}
 
 
 def sidecar_delete(sidecar_url, endpoint, timeout=30):
     """DELETE request to sidecar."""
     try:
-        response = requests.delete(f"{sidecar_url}{endpoint}", timeout=timeout)
+        response = http("DELETE", f"{sidecar_url}{endpoint}", timeout=timeout)
         if response.ok:
             return response.json()
         try:
@@ -733,11 +788,11 @@ def sidecar_delete(sidecar_url, endpoint, timeout=30):
         except Exception:
             error_detail = response.text or f"HTTP {response.status_code}"
         return {"error": error_detail}
-    except requests.ConnectionError:
+    except ConnectionFailed:
         return {"error": "Connection refused - is Stash Sense running?"}
-    except requests.Timeout:
+    except RequestTimeout:
         return {"error": "Request timed out"}
-    except requests.RequestException as e:
+    except RequestFailed as e:
         return {"error": f"Request failed: {e}"}
 
 

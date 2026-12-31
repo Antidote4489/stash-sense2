@@ -108,7 +108,7 @@ def combine_candidates(candidates: list[dict], links: list[dict]) -> list[dict]:
             combined["confidence"] = max(c.get("confidence") or 0 for c in members)
             # What same_person_hints() compares
             combined["aliases"] = list(dict.fromkeys(
-                n for r in [*members, *combined["merged"]] for n in _names(r).values()))
+                n for r in [*members, *combined["merged"]] for n in names_of(r).values()))
             known = [c["face_distances"] for c in members if c.get("face_distances") is not None]
             combined["face_distances"] = {
                 uid: min(d[uid] for d in known if uid in d) for uid in set().union(*known)} if known else None
@@ -121,7 +121,7 @@ def combine_candidates(candidates: list[dict], links: list[dict]) -> list[dict]:
     return result
 
 
-def _names(record: dict) -> dict[str, str]:
+def names_of(record: dict) -> dict[str, str]:
     """A record's names and aliases, by their letters and digits only (no accents, case or spaces)."""
     names = {}
     for name in (record.get("name"), record.get("original_name"), *(record.get("aliases") or [])):
@@ -143,7 +143,7 @@ def same_person_hints(combined: list[dict]) -> list[dict]:
     """Undecided matches (from combine_candidates()) that might be one person, and why: [{keys, reasons: [{text, keys}]}].
     Only a hint for the user, who may not merge different StashDB performers, so those never share a group."""
     pending = [c for c in combined if c.get("status") == "pending"]
-    names = {c["key"]: _names(c) for c in pending}
+    names = {c["key"]: names_of(c) for c in pending}
     pairs = []
     for a, b in combinations(pending, 2):
         distance = _face_distance(a, b)

@@ -4,6 +4,7 @@ Recommendations API Router
 Endpoints for managing recommendations, running analysis, and configuration.
 """
 
+import asyncio
 from copy import deepcopy
 from dataclasses import replace
 import json
@@ -18,7 +19,7 @@ import face_config
 from recommendations_db import Recommendation, RecommendationsDB
 from performer_data import stashbox_update_fields
 from performer_disambiguation import get_disambiguation
-from performer_links import combine_candidates, find_candidate, person_ids, same_person_hints
+from performer_links import combine_candidates, find_candidate, names_of, person_ids, same_person_hints
 from rate_limiter import user_is_waiting
 from stash_client_unified import StashClientUnified
 from analyzers import DuplicatePerformerAnalyzer, DuplicateSceneFilesAnalyzer, DuplicateScenesAnalyzer, UpstreamPerformerAnalyzer, UpstreamTagAnalyzer, UpstreamStudioAnalyzer, UpstreamSceneAnalyzer
@@ -1363,7 +1364,10 @@ async def list_recommendations(
         links = db.get_performer_links()
         for r in recs:
             if r.type == "gallery_face_match":
-                r.details["candidates"] = combine_candidates(r.details["candidates"], links)
+                # Most of the list's size, and only needed to accept one
+                r.details["candidates"] = [
+                    {k: v for k, v in c.items() if k not in ("image_ids", "face_distances")}
+                    for c in combine_candidates(r.details["candidates"], links)]
 
     return RecommendationListResponse(
         recommendations=[
@@ -3912,7 +3916,7 @@ async def _enrich_scene_face_match_candidates_with_local_links(stash, candidates
     except Exception:
         return
 
-    resolved_cache: dict[tuple[str, str], Optional[dict]] = {}
+    waiting: dict[tuple[str, str], list[dict]] = {}
     for candidate in candidates:
         if candidate.get("local_performer_id") or candidate.get("source"):
             continue
@@ -3921,17 +3925,14 @@ async def _enrich_scene_face_match_candidates_with_local_links(stash, candidates
         if not endpoint_domain or not stashdb_id:
             continue
         endpoint_url = mgr.get_endpoint_url(endpoint_domain) or endpoint_domain
-        cache_key = (endpoint_url, str(stashdb_id))
-        if cache_key not in resolved_cache:
-            try:
-                resolved_cache[cache_key] = await _find_linked_entity_by_stash_id(
-                    stash, "performer", endpoint_url, stashdb_id,
-                )
-            except Exception:
-                resolved_cache[cache_key] = None
-        linked = resolved_cache[cache_key]
-        if linked and linked.get("id"):
-            candidate["local_performer_id"] = linked["id"]
+        waiting.setdefault((endpoint_url, str(stashdb_id)), []).append(candidate)
+
+    found = await asyncio.gather(
+        *(_find_linked_entity_by_stash_id(stash, "performer", *key) for key in waiting), return_exceptions=True)
+    for linked, waiting_for_it in zip(found, waiting.values()):
+        if isinstance(linked, dict) and linked.get("id"):
+            for candidate in waiting_for_it:
+                candidate["local_performer_id"] = linked["id"]
 
 
 def _tag_matches_name_or_alias(tag: dict, expected_name: str) -> bool:
@@ -5039,13 +5040,15 @@ async def accept_gallery_face_matches(request: AcceptGalleryFaceMatchesRequest):
     if not selections:
         raise HTTPException(status_code=422, detail="No valid pending selections to accept")
 
-    gallery = await stash.get_gallery_by_id(rec.target_id)
+    # The images can be thousands
+    gallery = await (stash.get_gallery_by_id if request.tag_images else stash.get_gallery_location)(rec.target_id)
     if not gallery:
         raise HTTPException(status_code=404, detail="Gallery not found")
 
     accepted: list[tuple[dict, str]] = []
     ambiguous: list[dict] = []
-    for selection in selections:
+
+    async def resolve(selection: SceneFaceMatchSelection) -> None:
         candidate = candidates[selection.key]
         existing_id = candidate.get("local_performer_id") or selection.resolved_performer_id
         if candidate["merged"] and existing_id:
@@ -5063,8 +5066,8 @@ async def accept_gallery_face_matches(request: AcceptGalleryFaceMatchesRequest):
                 "profile_url": candidate.get("profile_url") or candidate.get("catalogue_url"),
                 "source": candidate.get("source"),
             })
-            continue
-        if await stash.get_performer(performer_id) is None:
+            return
+        if existing_id and await stash.get_performer(performer_id) is None:
             raise HTTPException(
                 status_code=409,
                 detail=f"{candidate['name']} no longer exists in Stash (deleted or merged). "
@@ -5072,6 +5075,19 @@ async def accept_gallery_face_matches(request: AcceptGalleryFaceMatchesRequest):
             )
         accepted.append((candidate, performer_id))
 
+    # Creating one takes a while: their details come from the source, and Stash downloads the photo. If some share a
+    # name or alias, one by one, so that the second is compared with the first.
+    names = [name for s in selections for name in names_of(candidates[s.key])]
+    slots = asyncio.Semaphore(3 if len(set(names)) == len(names) else 1)
+
+    async def resolve_in_turn(selection: SceneFaceMatchSelection) -> None:
+        async with slots:
+            await resolve(selection)
+
+    # All of them are finished before an error is reported
+    outcomes = await asyncio.gather(*map(resolve_in_turn, selections), return_exceptions=True)
+    if error := next((o for o in outcomes if o is not None), None):
+        raise error
     if ambiguous:
         return {"success": False, "ambiguous": ambiguous}
 

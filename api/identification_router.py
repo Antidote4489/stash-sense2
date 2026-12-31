@@ -810,9 +810,11 @@ def spread(items: list, count: int = 4) -> list:
 
 
 @router.get("/identify/gallery/{gallery_id}/faces")
-async def gallery_faces(gallery_id: str, performer_id: list[str] = Query(description="Every record of the person")):
+async def gallery_faces(
+    gallery_id: str, performer_id: list[str] = Query(description="Every record of the person"), pictures: bool = False,
+):
     """A few clear faces of one performer in this gallery, from the best to the worst match: the bad ones reveal a
-    mix-up."""
+    mix-up. With `pictures` each comes with its picture, and those without a usable one are left out."""
     gallery = await get_stash_client().get_gallery_by_id(gallery_id)
     if not gallery:
         raise HTTPException(status_code=404, detail="Gallery not found")
@@ -821,11 +823,25 @@ async def gallery_faces(gallery_id: str, performer_id: list[str] = Query(descrip
         # Found by an old version: only checked when its picture is requested, and weak matches are often no face
         faces = faces[:max(4, len(faces) // 2)]
     faces = [f for f in faces if f["quality"] is None or f["quality"] >= CLEAR_FACE]
-    return {"faces": [
+    faces = [
         {"image_id": f["image_id"], "performer_id": f["performer_id"],
          "confidence": max(0.0, min(1.0, 1.0 - (f["distance"] if f["distance"] is not None else 1.0)))}
         for f in spread(faces)
-    ]}
+    ]
+    if not pictures:
+        return {"faces": faces}
+    shown, error = [], None
+    for f in faces:  # one after the other: those of an opened gallery shouldn't wait for others loaded in advance
+        try:
+            data = await face_picture(f["image_id"], f["performer_id"])
+            shown.append({**f, "data_uri": f"data:image/jpeg;base64,{base64.b64encode(data).decode()}"})
+        except Exception as e:  # noqa: BLE001
+            if getattr(e, "status_code", None) != 404:
+                logger.warning("Could not load a face picture from image %s: %r", f["image_id"], e)
+                error = e
+    if error and not shown:
+        raise error if isinstance(error, HTTPException) else HTTPException(502, "The images could not be loaded")
+    return {"faces": shown}
 
 
 _FACE_CROP_SIZE = 256

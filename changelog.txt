@@ -1,5 +1,18 @@
 ## 2026-12-31
 
+### 0.57.0 (sidecar)
+- Improvement: accepting several new performers of a gallery creates up to three at a time, and no longer loads all
+  images of the gallery unless they are tagged too.
+- Improvement: opening a gallery recommendation looks its performers up at the same time, and the list is much smaller.
+- Feature: all face pictures of a performer can be requested at once.
+
+### 0.49.0 (plugin)
+- Feature: "Open next automatically" on a recommendation opens the next one after you decided, instead of the list.
+- Improvement: gallery recommendations open at once with what the list knows; the buttons follow when it is up to date.
+- Improvement: the list no longer waits for the numbers on its tabs.
+- Improvement: every request to the sidecar starts faster, and the face pictures of a gallery need far fewer of them
+  (now requires sidecar v0.57.0+).
+
 ### 0.48.1 (plugin)
 - Improvement: accepting, dismissing or merging a recommendation returns to the list at once instead of after 1.5
   seconds. The confirmation is shown there as a notification.

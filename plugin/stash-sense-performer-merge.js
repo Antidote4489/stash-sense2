@@ -50,7 +50,7 @@
 
   // ==================== Face pictures ====================
 
-  // Every picture is a separate request that starts a Python process in Stash
+  // Every request starts a Python process in Stash
   const MAX_REQUESTS = 4;
   const waiting = [];
   let running = 0;
@@ -103,8 +103,6 @@
 
   const fetchFaces = (galleryId, ids) => once(`faces|${galleryId}|${ids.join(',')}`,
     () => apiCall('gallery_faces', { gallery_id: galleryId, performer_ids: ids }));
-  const fetchCrop = (face) => once(`crop|${face.image_id}|${face.performer_id}`,
-    () => apiCall('gallery_face_crop', { image_id: face.image_id, performer_id: face.performer_id }));
 
   let preloadRun = 0;
 
@@ -116,14 +114,8 @@
       for (const c of rec.details.candidates.filter(c => c.status === 'pending')) {
         const photo = photoUrl(c);
         if (photo) new Image().src = SS.thumbnailUrl(photo);
-        try {
-          const { faces } = await fetchFaces(galleryId, c.member_ids || [c.stashdb_id]);
-          // One at a time, so that an opened gallery doesn't have to wait for these
-          for (const face of faces) {
-            if (run !== preloadRun) return;
-            await fetchCrop(face).catch(() => {});
-          }
-        } catch (e) { /* tried again when the gallery is opened */ }
+        // One at a time, so that an opened gallery doesn't have to wait for these. Failures are tried again there.
+        await fetchFaces(galleryId, c.member_ids || [c.stashdb_id]).catch(() => {});
         if (run !== preloadRun) return;
       }
     }
@@ -146,20 +138,12 @@
       }).join('');
       if (strip.dataset.photoKey) offerPhotos(strip, faces, `${galleryId}|${strip.dataset.photoKey}`);
       strip.hidden = !faces.length;
-      const slots = Array.from(strip.children);
-      await Promise.all(faces.map(async (f, i) => {
-        try {
-          const { data_uri: src } = await fetchCrop(f);
-          const img = document.createElement('img');
-          img.src = src;
-          img.alt = '';
-          (slots[i].querySelector('a') || slots[i]).appendChild(img);
-        } catch (e) {
-          slots[i].remove();
-          strip.hidden = !strip.children.length;
-          if (strip.hidden) strip.previousElementSibling?.matches('.ss-photo-hint') && strip.previousElementSibling.remove();
-        }
-      }));
+      strip.querySelectorAll('a').forEach((link, i) => {
+        const img = document.createElement('img');
+        img.src = faces[i].data_uri;
+        img.alt = '';
+        link.appendChild(img);
+      });
     } catch (e) {
       console.error(`[${SS.PLUGIN_NAME}] Could not load the pictures of a match:`, e);
       strip.hidden = true;

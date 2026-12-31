@@ -2031,31 +2031,31 @@
     const cached = currentState.listCache;
     const cachedCounts = currentState.countsCache;
     try {
-      let allRecommendations, total, typeCounts;
-      const countsHit = cachedCounts && cachedCounts.type === currentState.type;
-      const countsPromise = countsHit
-        ? Promise.resolve(cachedCounts.counts)
-        : RecommendationsAPI.getCounts()
-          .then(r => r.counts?.[currentState.type] || {})
-          .catch(() => ({}));
+      let allRecommendations, total;
+      const { type, status: shownStatus } = currentState;
+      const tabs = Array.from(container.querySelectorAll('.ss-filter-tab'));
+      const showCount = (tab, count) => {
+        const label = tab.dataset.status.charAt(0).toUpperCase() + tab.dataset.status.slice(1);
+        tab.textContent = `${label} (${count})`;
+      };
+      const showCounts = (counts) => tabs.forEach(tab => showCount(tab, counts[tab.dataset.status] || 0));
+      if (cachedCounts?.type === type) {
+        showCounts(cachedCounts.counts);
+      } else {
+        // The list doesn't wait for these: counting takes longer than showing it
+        RecommendationsAPI.getCounts().then(r => {
+          if (!container.contains(tabs[0])) return; // something may have been decided on since
+          const counts = r.counts?.[type] || {};
+          currentState.countsCache = { type, counts };
+          showCounts(counts);
+        }).catch(() => {});
+      }
 
       if (cached && cached.key === cacheKey) {
         ({ recommendations: allRecommendations, total } = cached);
-        typeCounts = await countsPromise;
-        if (!countsHit) currentState.countsCache = { type: currentState.type, counts: typeCounts };
       } else {
-        const [result, resolvedTypeCounts] = await Promise.all([
-          RecommendationsAPI.getList({
-            type: currentState.type,
-            status: currentState.status,
-            limit: BULK_FETCH_LIMIT,
-            offset: 0,
-          }),
-          countsPromise,
-        ]);
-
-        typeCounts = resolvedTypeCounts;
-        if (!countsHit) currentState.countsCache = { type: currentState.type, counts: typeCounts };
+        const result = await RecommendationsAPI.getList({ type, status: shownStatus, limit: BULK_FETCH_LIMIT, offset: 0 });
+        if (!container.contains(tabs[0])) return; // another view was opened meanwhile
         allRecommendations = result.recommendations;
         total = result.total;
 
@@ -2106,13 +2106,7 @@
         (currentState.page + 1) * PAGE_SIZE,
       );
 
-      // Update tab labels with counts
-      container.querySelectorAll('.ss-filter-tab').forEach(tab => {
-        const status = tab.dataset.status;
-        const count = typeCounts[status] || 0;
-        const label = status.charAt(0).toUpperCase() + status.slice(1);
-        tab.textContent = `${label} (${count})`;
-      });
+      showCount(tabs.find(tab => tab.dataset.status === shownStatus), total);
 
       const listContent = container.querySelector('.ss-list-content');
 
@@ -2692,19 +2686,59 @@
 
   // ==================== Detail View ====================
 
+  /** The page around a recommendation. Returns the element for its content, which shows a spinner. */
+  function renderDetailFrame(container) {
+    container.innerHTML = `
+      <div class="ss-detail-header">
+        <button class="ss-btn ss-btn-back" id="ss-back-btn">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+            <path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/>
+          </svg>
+          Back
+        </button>
+        ${currentState.status === 'pending' ? `
+        <label class="ss-toggle-label">
+          <input type="checkbox" id="ss-open-next" ${opensNext() ? 'checked' : ''} />
+          <span>Open next automatically</span>
+        </label>` : ''}
+      </div>
+      <div class="ss-detail-content"><div class="ss-loading-inline"><div class="ss-spinner"></div></div></div>
+    `;
+    container.querySelector('#ss-back-btn').addEventListener('click', () => {
+      currentState.view = 'list';
+      currentState.selectedRec = null;
+      renderCurrentView(container);
+    });
+    container.querySelector('#ss-open-next')?.addEventListener('change', (e) => {
+      localStorage.setItem(OPEN_NEXT, e.target.checked ? '1' : '0');
+    });
+    return container.querySelector('.ss-detail-content');
+  }
+
   async function renderDetail(container) {
-    let rec = currentState.selectedRec;
-    if (!rec) {
+    const opened = currentState.selectedRec;
+    if (!opened) {
       currentState.view = 'list';
       renderCurrentView(container);
       return;
     }
+    let rec = opened;
+
+    const content = renderDetailFrame(container);
+    // A gallery is shown right away as the list knows it, but can only be decided on once it is up to date
+    const early = rec.type === 'gallery_face_match' && rec.details?.candidates;
+    if (early) {
+      renderGalleryFaceMatchDetail(content, rec);
+      content.querySelectorAll('button').forEach(btn => { btn.disabled = true; });
+    }
+    const left = () => currentState.view !== 'detail' || currentState.selectedRec !== opened || !container.contains(content);
 
     // Refresh recommendation from backend on open so stale scene references
     // can be pruned server-side after list load.
     if (rec.id != null) {
       try {
         rec = await RecommendationsAPI.getOne(rec.id);
+        if (left()) return;
         currentState.selectedRec = rec;
         // A deep link (or hand-edited URL) may name a different queue than
         // the recommendation actually belongs to; Back should return there.
@@ -2713,6 +2747,7 @@
           syncRoute('replace');
         }
       } catch (e) {
+        if (left()) return;
         const msg = String(e?.message || e || '');
         // "recommendation removed because" is the stable prefix every server-side prune reason starts
         // with (missing scene, missing file, fileless scene, ...) -- match on that prefix, not the full
@@ -2727,33 +2762,16 @@
             : `Failed to open recommendation: ${msg}`,
           stale ? 'warning' : 'error',
         );
-        if (stale) removeFromListCache(rec.id);
+        if (stale) {
+          returnFromDetail(rec.id);
+          return;
+        }
         currentState.view = 'list';
         currentState.selectedRec = null;
         renderCurrentView(document.getElementById('ss-recommendations') || container);
         return;
       }
     }
-
-    container.innerHTML = `
-      <div class="ss-detail-header">
-        <button class="ss-btn ss-btn-back" id="ss-back-btn">
-          <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
-            <path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/>
-          </svg>
-          Back
-        </button>
-      </div>
-      <div class="ss-detail-content"></div>
-    `;
-
-    container.querySelector('#ss-back-btn').addEventListener('click', () => {
-      currentState.view = 'list';
-      currentState.selectedRec = null;
-      renderCurrentView(container);
-    });
-
-    const content = container.querySelector('.ss-detail-content');
 
     if (rec.type === 'duplicate_performer') {
       renderDuplicatePerformerDetail(content, rec);
@@ -2776,7 +2794,8 @@
     } else if (rec.type === 'scene_face_match') {
       await renderSceneFaceMatchDetail(content, rec);
     } else if (rec.type === 'gallery_face_match') {
-      renderGalleryFaceMatchDetail(content, rec);
+      renderGalleryFaceMatchDetail(content, rec, !!content.querySelector('#ss-gfm-tag-images')?.checked);
+      if (rec.status === 'pending') SS.PerformerMerge.preload(pendingAfter(rec.id).slice(0, 5));
     } else {
       content.innerHTML = `<p>Unknown recommendation type: ${escapeHtml(rec.type)}</p>`;
     }
@@ -2894,10 +2913,7 @@
         btn.disabled = true;
         btn.textContent = 'Dismissing...';
         await RecommendationsAPI.dismiss(rec.id, 'User dismissed');
-        removeFromListCache(rec.id);
-        currentState.view = 'list';
-        currentState.selectedRec = null;
-        renderCurrentView(document.getElementById('ss-recommendations'));
+        returnFromDetail(rec.id);
       } catch (e) {
         btn.textContent = `Failed: ${e.message}`;
         btn.disabled = false;
@@ -3083,10 +3099,7 @@
         btn.disabled = true;
         btn.textContent = 'Dismissing...';
         await RecommendationsAPI.dismiss(rec.id, 'User dismissed');
-        removeFromListCache(rec.id);
-        currentState.view = 'list';
-        currentState.selectedRec = null;
-        renderCurrentView(document.getElementById('ss-recommendations'));
+        returnFromDetail(rec.id);
       } catch (e) {
         btn.textContent = `Failed: ${e.message}`;
         btn.disabled = false;
@@ -3295,10 +3308,7 @@
     }
 
     function returnToRecommendationList() {
-      removeFromListCache(rec.id);
-      currentState.view = 'list';
-      currentState.selectedRec = null;
-      renderCurrentView(document.getElementById('ss-recommendations') || container);
+      returnFromDetail(rec.id);
     }
 
     function ensureSuccessful(result, fallbackMessage) {
@@ -4047,8 +4057,8 @@
 
 
   /**
-   * Go back to the recommendation list at once after an action succeeded, with
-   * `successText` as a notification there (null: the caller already showed one).
+   * Leave a recommendation at once after an action succeeded (see
+   * returnFromDetail), with `successText` as a notification (null: the caller already showed one).
    *
    * `recId` must be the id of the recommendation this action just resolved,
    * captured by the caller up front -- not read from `currentState.selectedRec`
@@ -4067,17 +4077,35 @@
    */
   function showSuccessAndReturn(successText, recId) {
     showToast(successText, 'success');
-    // The action already succeeded server-side -- drop this one recommendation
-    // from the cached list instead of invalidating it, so returning to the list
-    // is instant and doesn't reorder/reload everything else. Do this regardless
-    // of where the user has navigated to since the action was triggered.
+    returnFromDetail(recId);
+  }
+
+  // Open the next recommendation instead of the list after deciding on one
+  const OPEN_NEXT = 'ss-open-next';
+  const opensNext = () => localStorage.getItem(OPEN_NEXT) === '1';
+
+  /** The ones after this one in the pending list it was opened from. */
+  function pendingAfter(recId) {
+    const cache = currentState.listCache;
+    if (!cache || cache.key !== `${currentState.type}:pending` || currentState.status !== 'pending') return [];
+    const index = cache.recommendations.findIndex(r => r.id === recId);
+    return index === -1 ? [] : cache.recommendations.slice(index + 1);
+  }
+
+  /** A recommendation was decided on or is gone: go on with the next one or back to the list. */
+  function returnFromDetail(recId) {
+    const next = (opensNext() && pendingAfter(recId)[0]) || null;
+    // Drop this one from the cached list instead of invalidating it, so returning to the list is instant and doesn't
+    // reorder/reload everything else. Regardless of where the user has navigated to since the action was triggered.
     removeFromListCache(recId);
     const page = document.getElementById('ss-recommendations');
     if (!page) return; // left the plugin meanwhile
-    if (currentState.selectedRec?.id === recId) {
-      currentState.view = 'list';
-      currentState.selectedRec = null;
+    if (currentState.view === 'detail' && currentState.selectedRec?.id === recId) {
+      currentState.view = next ? 'detail' : 'list';
+      currentState.selectedRec = next;
+      if (next) syncRoute('replace'); // the browser's Back button leads to the list, not to the decided one
       renderCurrentView(page);
+      if (next) window.scrollTo(0, 0);
     } else if (currentState.view === 'list' && !currentState.selectedRec) {
       // Already back in the list, which still shows the resolved item
       renderCurrentView(page);
@@ -4213,10 +4241,7 @@
         try {
           await RecommendationsAPI.resolve(rec.id, 'auto_resolved', { note: 'Performer was deleted from Stash' });
         } catch (_) {}
-        removeFromListCache(rec.id);
-        currentState.view = 'list';
-        currentState.selectedRec = null;
-        renderCurrentView(document.getElementById('ss-recommendations'));
+        returnFromDetail(rec.id);
         return;
       }
     } catch (_) {
@@ -4231,10 +4256,7 @@
       try {
         await RecommendationsAPI.resolve(rec.id, 'accepted_no_changes', { note: 'All differences were cosmetic' });
       } catch (_) {}
-      removeFromListCache(rec.id);
-      currentState.view = 'list';
-      currentState.selectedRec = null;
-      renderCurrentView(document.getElementById('ss-recommendations'));
+      returnFromDetail(rec.id);
       return;
     }
 
@@ -4377,10 +4399,7 @@
         dismissToggle.textContent = 'Dismissing...';
         try {
           await RecommendationsAPI.dismissUpstream(rec.id, 'User dismissed', opt.permanent);
-          removeFromListCache(rec.id);
-          currentState.view = 'list';
-          currentState.selectedRec = null;
-          renderCurrentView(document.getElementById('ss-recommendations'));
+          returnFromDetail(rec.id);
         } catch (e) {
           dismissToggle.textContent = `Failed: ${e.message}`;
           dismissToggle.disabled = false;
@@ -4747,10 +4766,7 @@
       try {
         await RecommendationsAPI.resolve(rec.id, 'accepted_no_changes', { note: 'All differences were cosmetic' });
       } catch (_) {}
-      removeFromListCache(rec.id);
-      currentState.view = 'list';
-      currentState.selectedRec = null;
-      renderCurrentView(document.getElementById('ss-recommendations'));
+      returnFromDetail(rec.id);
       return;
     }
 
@@ -4860,10 +4876,7 @@
         dismissToggle.textContent = 'Dismissing...';
         try {
           await RecommendationsAPI.dismissUpstream(rec.id, 'User dismissed', opt.permanent);
-          removeFromListCache(rec.id);
-          currentState.view = 'list';
-          currentState.selectedRec = null;
-          renderCurrentView(document.getElementById('ss-recommendations'));
+          returnFromDetail(rec.id);
         } catch (e) {
           dismissToggle.textContent = `Failed: ${e.message}`;
           dismissToggle.disabled = false;
@@ -5044,10 +5057,7 @@
       try {
         await RecommendationsAPI.resolve(rec.id, 'accepted_no_changes', { note: 'All differences were cosmetic' });
       } catch (_) {}
-      removeFromListCache(rec.id);
-      currentState.view = 'list';
-      currentState.selectedRec = null;
-      renderCurrentView(document.getElementById('ss-recommendations'));
+      returnFromDetail(rec.id);
       return;
     }
 
@@ -5156,10 +5166,7 @@
         dismissToggle.textContent = 'Dismissing...';
         try {
           await RecommendationsAPI.dismissUpstream(rec.id, null, opt.permanent);
-          removeFromListCache(rec.id);
-          currentState.view = 'list';
-          currentState.selectedRec = null;
-          renderCurrentView(document.getElementById('ss-recommendations'));
+          returnFromDetail(rec.id);
         } catch (e) {
           errorDiv.innerHTML = `<div>${escapeHtml(e.message)}</div>`;
           errorDiv.style.display = 'block';
@@ -5432,10 +5439,7 @@
       try {
         await RecommendationsAPI.resolve(rec.id, 'accepted_no_changes', { note: 'All differences were cosmetic' });
       } catch (_) {}
-      removeFromListCache(rec.id);
-      currentState.view = 'list';
-      currentState.selectedRec = null;
-      renderCurrentView(document.getElementById('ss-recommendations'));
+      returnFromDetail(rec.id);
       return;
     }
 
@@ -6074,10 +6078,7 @@
         dismissToggle.textContent = 'Dismissing...';
         try {
           await RecommendationsAPI.dismissUpstream(rec.id, null, opt.permanent);
-          removeFromListCache(rec.id);
-          currentState.view = 'list';
-          currentState.selectedRec = null;
-          renderCurrentView(document.getElementById('ss-recommendations'));
+          returnFromDetail(rec.id);
         } catch (e) {
           errorDiv.innerHTML = `<div>${escapeHtml(e.message)}</div>`;
           errorDiv.style.display = 'block';
@@ -6225,10 +6226,7 @@
           const stale = /recommendation not found|recommendation removed because/i.test(msg);
           if (stale) {
             showToast('Recommendation removed because source/target scene no longer exists.', 'warning');
-            removeFromListCache(rec.id);
-            currentState.view = 'list';
-            currentState.selectedRec = null;
-            renderCurrentView(document.getElementById('ss-recommendations') || container);
+            returnFromDetail(rec.id);
             return;
           }
           applyBtn.textContent = `Failed: ${msg}`;
@@ -6250,10 +6248,7 @@
         const stale = /scene .*not found|removed stale upstream scene recommendation|recommendation removed because|recommendation not found/i.test(msg);
         if (stale) {
           showToast('Recommendation removed because source/target scene no longer exists.', 'warning');
-          removeFromListCache(rec.id);
-          currentState.view = 'list';
-          currentState.selectedRec = null;
-          renderCurrentView(document.getElementById('ss-recommendations') || container);
+          returnFromDetail(rec.id);
           return;
         }
         errorDiv.innerHTML = `<div>${escapeHtml(msg)}</div>`;

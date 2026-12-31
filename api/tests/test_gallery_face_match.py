@@ -170,6 +170,7 @@ async def pending(db):
         _performer(1, local_performer_id="7", image_ids=["1", "99"]), _performer(2)])})
     stash = MagicMock()
     stash.get_gallery_by_id = AsyncMock(return_value={"id": "1", "images": [{"id": "1"}, {"id": "2"}]})
+    stash.get_gallery_location = AsyncMock(return_value={"id": "1"})
     stash.get_performer = AsyncMock(return_value={"id": "7"})
     stash.add_performers_to_gallery = AsyncMock()
     stash.add_performers_to_images = AsyncMock()
@@ -199,6 +200,33 @@ async def test_accept_one_then_create_the_other(db, pending):
     assert result["local_performer_ids"] == {"stashdb.org:uuid2": "8"}
     stash.add_performers_to_gallery.assert_awaited_with("1", ["8"])
     assert db.get_recommendation(rec_id).status == "resolved"
+
+
+@pytest.mark.parametrize("alias, at_once", [("Other", 3), ("p3", 1)])
+async def test_performers_are_created_at_once_unless_they_share_a_name(db, pending, alias, at_once):
+    await _scan(db, [_gallery(2)], {"2": _result(2, [
+        _performer(2, aliases=[alias]), _performer(3), _performer(4), _performer(5)])})
+    rec_id = next(r.id for r in _recs(db) if r.target_id == "2")
+    running, most = 0, 0
+
+    async def create(*args, **kwargs):
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        await asyncio.sleep(0.01)
+        running -= 1
+        return {"id": "8"}
+
+    with patch.object(rr, "_create_performer_from_stashbox", create):
+        assert (await _accept(rec_id, 2, 3, 4, 5))["status"] == "resolved"
+    assert most == at_once
+
+
+async def test_list_leaves_out_the_images(db, pending):
+    listed = (await rr.list_recommendations(type="gallery_face_match", status="pending", limit=10, offset=0)).recommendations[0]
+    assert [c["name"] for c in listed.details["candidates"]] == ["P1", "P2"]
+    assert not any("image_ids" in c for c in listed.details["candidates"])
+    assert (await rr.get_recommendation(pending[0])).details["candidates"][0]["image_ids"] == ["1", "99"]
 
 
 async def test_ambiguous_performer_applies_nothing(db, pending):

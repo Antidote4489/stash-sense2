@@ -139,3 +139,15 @@ def test_portrait_box_stays_in_the_image_and_keeps_its_shape():
     assert ident.portrait_box((1000, 500), 900, 400, 100, 100) == (800, 200, 1000, 500)
     # A face as large as the image
     assert ident.portrait_box((400, 300), 0, 0, 400, 300) == (100, 0, 300, 300)
+
+
+async def test_faces_with_their_pictures(stash):
+    one = AsyncMock(side_effect=[b"1", HTTPException(404), RuntimeError("Stash is slow"), b"4"])
+    with patch.object(ident, "face_picture", one):
+        faces = (await ident.gallery_faces("1", ["a"], pictures=True))["faces"]
+    assert [(f["image_id"], f["data_uri"]) for f in faces] == [
+        ("1", "data:image/jpeg;base64,MQ=="), ("10", "data:image/jpeg;base64,NA==")]
+    with patch.object(ident, "face_picture", AsyncMock(side_effect=RuntimeError("Stash is down"))):
+        with pytest.raises(HTTPException) as e:  # not "no faces", which the plugin would remember
+            await ident.gallery_faces("1", ["a"], pictures=True)
+    assert e.value.status_code == 502

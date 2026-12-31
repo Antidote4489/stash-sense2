@@ -221,6 +221,8 @@ The local performer index is rebuilt from your Stash performers by the **Local P
 
 Each match shows some of its faces from the gallery. If several matches are the same person, use **Same person...** to compare and merge them: missing details and links are filled in from the other sources, and later scans combine them right away. A hint above the matches points out which ones might be the same person and why (similar faces, or a shared name or alias). Two different StashDB performers can't be merged. If no source has a photo, choose one of the faces. The **Merged** tab lists your merges and can remove a connection for new matches.
 
+To work through many recommendations, tick **Open next automatically** at the top of one: after each decision the next one opens instead of the list. Your browser remembers the choice.
+
 Detected faces are cached per scene. Each scene remembers which video file (its id and duration) the cache was built from; if the primary file is replaced or a longer video is merged in, the cache is dropped and the next scan reads the new video. This is checked on every identify, at startup, and at the start of **Fingerprint Missing** and **Refresh Outdated**.
 
 ### Container Updates

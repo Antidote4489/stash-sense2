@@ -23,7 +23,7 @@
   // change this constant to match.
   const PLUGIN_ID = 'stash-sense2';
   const PLUGIN_NAME = 'Stash Sense 2';
-  const PLUGIN_VERSION = '0.48.1';
+  const PLUGIN_VERSION = '0.49.0';
 
   // Where each half of this project actually ships from on GitHub -- NOT
   // the same repo for both, despite both living in this one monorepo's
@@ -72,7 +72,7 @@
   //
   // Bumped to 0.55.0 for merged performers: /performer-links/*, the face
   // pictures and dismissing a match of a gallery don't exist on an older sidecar.
-  const MIN_SIDECAR_VERSION = '0.56.0';
+  const MIN_SIDECAR_VERSION = '0.57.0';
 
   // Default settings
   const DEFAULTS = {
