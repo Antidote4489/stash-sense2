@@ -375,3 +375,50 @@ class TestCreatePerformerActionAmbiguity:
         assert result["success"] is True
         assert result["performer"]["id"] == "777"
         stash.search_performers.assert_not_called()
+
+
+class TestDifferentPeopleOnStashDB:
+    """Two StashDB ids are two people, so a shared name or alias is nothing to ask about."""
+
+    STASHDB = "https://stashdb.org/graphql"
+
+    def _local(self, performer_id="42", endpoint=STASHDB, name="Main Name"):
+        return {"id": performer_id, "name": name, "alias_list": ["Jane Doe"],
+                "stash_ids": [{"endpoint": endpoint, "stash_id": "other-uuid"}]}
+
+    async def _create(self, stash, endpoint=STASHDB):
+        from recommendations_router import _create_performer_from_stashbox
+        return await _create_performer_from_stashbox(stash, {"name": "Jane Doe"}, endpoint, "new-uuid-1")
+
+    async def test_creates_without_asking(self):
+        stash = _mock_stash(search_performers=AsyncMock(return_value=[self._local()]))
+        assert (await self._create(stash))["id"] == "999"
+        assert stash.create_performer.call_args.kwargs["stash_ids"] == [{"endpoint": self.STASHDB, "stash_id": "new-uuid-1"}]
+
+    @pytest.mark.parametrize("local, endpoint", [
+        ("https://theporndb.net/graphql", STASHDB), (STASHDB, "https://theporndb.net/graphql")])
+    async def test_still_asks_if_one_is_not_on_stashdb(self, local, endpoint):
+        from recommendations_router import PerformerIdentityAmbiguous
+        stash = _mock_stash(search_performers=AsyncMock(return_value=[self._local(endpoint=local)]))
+        with pytest.raises(PerformerIdentityAmbiguous):
+            await self._create(stash, endpoint)
+
+    async def test_only_offers_those_it_could_be(self):
+        from recommendations_router import PerformerIdentityAmbiguous
+        unlinked = {"id": "43", "name": "Jane Doe", "alias_list": [], "stash_ids": []}
+        stash = _mock_stash(search_performers=AsyncMock(return_value=[self._local(), unlinked]))
+        with pytest.raises(PerformerIdentityAmbiguous) as e:
+            await self._create(stash)
+        assert [c["id"] for c in e.value.candidates] == ["43"]
+
+    @pytest.mark.parametrize("known, taken, expected", [
+        (None, 1, "stashdb.org new-uuid"), ("Canada", 1, "Canada"), ("Canada", 2, "Canada, stashdb.org new-uuid")])
+    async def test_identical_name_gets_a_disambiguation(self, known, taken, expected):
+        """Stash refuses a second performer with the same name and disambiguation."""
+        exists = RuntimeError("performer with name 'Jane Doe' already exists")
+        stash = _mock_stash(
+            search_performers=AsyncMock(return_value=[self._local(name="Jane Doe")]),
+            create_performer=AsyncMock(side_effect=[exists] * taken + [{"id": "999", "name": "Jane Doe"}]))
+        with patch("recommendations_router.get_disambiguation", return_value=known):
+            assert (await self._create(stash))["id"] == "999"
+        assert stash.create_performer.call_args.kwargs["disambiguation"] == expected

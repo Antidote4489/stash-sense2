@@ -3415,6 +3415,15 @@ async def _fetch_stashbox_performer_urls(endpoint: str, stashbox_id: str) -> lis
     return [u.get("url") for u in (performer.get("urls") or []) if u.get("url")]
 
 
+def _is_someone_else_on_stashdb(performer: dict, endpoint: str, stashbox_id: str) -> bool:
+    """Whether a local performer is linked to StashDB, but only to other people than this one."""
+    if _normalize_endpoint_for_compare(endpoint) != "stashdb.org":
+        return False
+    linked = {str(s.get("stash_id")) for s in performer.get("stash_ids") or []
+              if _normalize_endpoint_for_compare(s.get("endpoint")) == "stashdb.org"}
+    return bool(linked) and str(stashbox_id) not in linked
+
+
 async def _check_performer_identity(
     stash, name: str, endpoint: str, stashbox_id: str, profile_url: Optional[str] = None,
     is_catalogue: bool = False,
@@ -3446,8 +3455,8 @@ async def _check_performer_identity(
         so _finalize_hard_match can add this endpoint/stashbox_id and/or
         the candidate's profile URL without a second fetch or risking a
         duplicate entry. Safe to use/link without asking.
-      {"status": "no_match"} -- no local performer matches by name or alias
-        at all. Safe to create fresh; nothing to disambiguate.
+      {"status": "no_match"} -- no local performer matches by name or alias,
+        or only ones that are someone else on StashDB. Safe to create fresh; nothing to disambiguate.
       {"status": "ambiguous", "candidates": [...]} -- name/alias match(es)
         exist but no hard evidence either way. Callers must never auto-apply
         this -- surface `candidates` for the user to explicitly pick one or
@@ -3506,6 +3515,10 @@ async def _check_performer_identity(
                     "status": "hard_match", "performer_id": match["id"], "performer_name": match.get("name"),
                     "stash_ids": match.get("stash_ids") or [], "urls": match.get("urls") or [],
                 }
+
+    candidates = [c for c in candidates if not _is_someone_else_on_stashdb(c, endpoint, stashbox_id)]
+    if not candidates:
+        return {"status": "no_match"}
 
     return {
         "status": "ambiguous",
@@ -3706,7 +3719,15 @@ async def _do_create_performer(
             raise PerformerIdentityAmbiguous(identity["candidates"]) from exc
         if identity["status"] == "hard_match":
             return await _finalize_hard_match(stash, identity, endpoint, stashbox_id, profile_url=profile_url)
-        raise
+        # Someone else with the same name: Stash only allows that with a different disambiguation
+        domain = _normalize_endpoint_for_compare(endpoint)
+        known = get_disambiguation(f"{domain}:{stashbox_id}")
+        try:
+            created = await stash.create_performer(**fields, disambiguation=known or f"{domain} {stashbox_id[:8]}")
+        except RuntimeError as retry_exc:
+            if not known or "already exists" not in str(retry_exc).lower():
+                raise
+            created = await stash.create_performer(**fields, disambiguation=f"{known}, {domain} {stashbox_id[:8]}")
     await _enrich_performer_after_create(stash, created["id"], stashbox_id, endpoint)
     return created
 
